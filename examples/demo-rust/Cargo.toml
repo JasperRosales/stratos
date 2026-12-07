@@ -1,0 +1,7 @@
+# Rust demo service for stratos deployments
+[package]
+name = "demo-rust"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]

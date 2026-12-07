@@ -1,0 +1,163 @@
+# Stratos — Mini Cloud Platform
+
+A compact, self-contained PaaS written in **Rust + Tokio**: deploy applications from a
+source directory, manage apps and environments, stream logs live, and monitor running
+services with real CPU/RAM metrics and TCP health checks.
+
+Deployments are **real local processes** — Stratos detects your project type, runs the
+build, allocates a port, supervises the process (auto-restart with backoff), health-checks
+it, and tears it down gracefully.
+
+```
+ ┌────────────┐   deploy    ┌──────────────────────────────────────────┐
+ │  stratos   │ ──────────► │  Stratos API server (axum + tokio)       │
+ │    CLI     │             │                                          │
+ └────────────┘             │  build pipeline (npm/cargo/pip/static)   │
+                            │  supervisor (spawn · restart · SIGTERM)  │
+                            │  health checks + sysinfo metrics         │
+                            │  SQLite (WAL): apps · envs · logs ·      │
+                            │    deployments · metrics · env vars      │
+                            └──────────────────────────────────────────┘
+```
+
+## Quick start
+
+```bash
+# 1. Run the platform
+stratos serve
+# → API on http://127.0.0.1:7100, app ports from 18080
+
+# 2. Deploy the example Node service (auto-detects package.json)
+stratos deploy examples/demo-node --app demo --env prod
+# status     queued → building → starting → running
+# url        http://127.0.0.1:18080
+
+curl http://127.0.0.1:18080/health
+
+# 3. Watch it
+stratos status
+stratos logs <deployment-id> -f
+stratos status <deployment-id>          # + latest CPU/RAM metrics
+
+# 4. Lifecycle
+stratos stop <deployment-id>
+stratos start <deployment-id>           # restart from recorded config
+```
+
+### Deploying to multiple environments
+
+```bash
+stratos deploy examples/demo-node --app demo --env staging
+stratos deploy examples/demo-node --app demo --env prod
+# env vars apply per environment and are injected into the process:
+stratos set-var demo prod APP_NAME=demo-prod
+```
+
+### Supported project types (auto-detected)
+
+| Marker files                    | Build                                   | Start                            |
+|---------------------------------|-----------------------------------------|----------------------------------|
+| `package.json`                  | `npm ci/install` + `npm run build` (if any) | `npm start` or `node <main>` |
+| `Cargo.toml`                    | `cargo build --release`                 | `target/release/<bin>`           |
+| `requirements.txt`/`pyproject.toml` | `python3 -m venv .venv` + pip install | `.venv/bin/python <entry>`     |
+| `index.html` only               | —                                       | `python3 -m http.server {PORT}`  |
+
+Explicit overrides: `--build-command "make build" --start-command "./run.sh"`.
+The placeholder `{PORT}` in a start command is replaced with the allocated port.
+
+## Deployment lifecycle
+
+```
+queued → building → starting → running ⇄ unhealthy
+                    │             │
+                    ▼             ├─ auto-restart ×3 (backoff 2s·4s·8s) → crashed
+                 failed           └─ stop (SIGTERM → SIGKILL after 5s) → stopped
+```
+
+- **Port allocation**: scans upward from `--port-base` (18080), skipping ports used by
+  live deployments and ports that fail a bind probe.
+- **Supervisor**: owns the child process; unexpected exits restart with exponential
+  backoff up to 3 times, then the deployment is marked `crashed`.
+- **Replacing**: deploying again into the same environment stops the previous
+  deployment first (blue/green-lite replacement).
+- **Health checks**: every 10 s, TCP connect to the app port; failure flips the status
+  to `unhealthy`, recovery flips it back.
+- **Metrics**: every 5 s, CPU % and RSS (MB) per PID via sysinfo; points retained 24 h.
+- **Boot reconciliation**: on server start, previously "live" deployments are marked
+  `stopped` (their processes died with the old server); restart with `stratos start`.
+
+## API
+
+```
+GET    /api                              endpoint index
+GET    /api/health                       platform health
+
+POST   /api/apps                         {name, description}
+GET    /api/apps
+GET    /api/apps/{id}                    app + environments
+DELETE /api/apps/{id}                    stops all deployments, cascades
+POST   /api/apps/{id}/environments       {name}
+GET    /api/apps/{id}/environments
+
+GET    /api/environments/{id}/vars       values masked
+PUT    /api/environments/{id}/vars       {key, value} — applies on next deploy
+DELETE /api/environments/{id}/vars/{key}
+
+POST   /api/deployments                  {app, env, source_dir, build_command?, start_command?}
+                                         → 202, app/env auto-created
+GET    /api/deployments?app=&env=&status=
+GET    /api/deployments/{id}             detail + latest metrics + url
+DELETE /api/deployments/{id}
+POST   /api/deployments/{id}/stop        graceful (SIGTERM)
+POST   /api/deployments/{id}/start       restart from recorded config
+GET    /api/deployments/{id}/logs?limit=&after_id=&stream=
+GET    /api/deployments/{id}/logs/stream Server-Sent Events (live tail)
+GET    /api/deployments/{id}/metrics?points=60
+```
+
+### Auth
+
+Set `STRATOS_API_KEY=...` on the server (or `--api-key`); every `/api` request must then
+carry `X-API-Key: ...`. The CLI reads `MINICLOUD_API_KEY`.
+
+### Live logs via SSE
+
+```bash
+curl -N http://127.0.0.1:7100/api/deployments/<id>/logs/stream
+# data: {"deployment_id":"...","stream":"stdout","message":"...","ts":"..."}
+```
+
+## Configuration
+
+| Env var              | Default          | Meaning                          |
+|----------------------|------------------|----------------------------------|
+| `STRATOS_PORT`       | `7100`           | API port                         |
+| `STRATOS_DB`         | `data/stratos.db`| SQLite file (WAL)                |
+| `STRATOS_API_KEY`    | unset (no auth)  | require `X-API-Key`              |
+| `STRATOS_PORT_BASE`  | `18080`          | first app port                   |
+
+## CLI reference
+
+```
+stratos serve [--port] [--db] [--api-key] [--port-base]
+stratos deploy <dir> --app NAME [--env prod] [--build-command] [--start-command] [--host]
+stratos status [deployment-id] [--host]
+stratos logs <id> [-f] [--tail N] [--host]
+stratos stop <id> [--host]
+stratos start <id> [--host]
+stratos apps [--create NAME] [--host]
+stratos set-var <app> <env> KEY=VALUE [--host]
+```
+
+## Tests
+
+```bash
+cargo test     # project-type detection
+cargo build    # release: cargo build --release
+```
+
+## Example apps
+
+- `examples/demo-node` — Node http service with a build script (exercises the pipeline)
+- `examples/demo-static` — static site served by python http.server
+- `examples/demo-rust` — plain-TCP Rust binary built with `cargo build --release`

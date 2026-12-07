@@ -1,0 +1,10 @@
+{
+  "name": "demo-node",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Tiny Node service for testing stratos deployments",
+  "scripts": {
+    "build": "echo 'building demo-node (no-op build step)'",
+    "start": "node server.js"
+  }
+}
