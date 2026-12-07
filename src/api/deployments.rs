@@ -82,6 +82,14 @@ pub async fn deploy(State(state): State<AppState>, Json(req): Json<DeployRequest
     let detection = detect::detect(&source, req.build_command.as_deref(), req.start_command.as_deref())
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
 
+    // Resolve the deployment driver: request wins, then server default.
+    let driver = req.driver.unwrap_or_else(|| state.cfg.default_driver.clone());
+    if driver != "process" && driver != "docker" {
+        return Err(ApiError::bad_request(format!(
+            "unknown driver '{driver}' (expected \"process\" or \"docker\")"
+        )));
+    }
+
     // Deployment automation: replacing a live deployment in the same env stops the old one.
     let live = sqlx::query_as::<_, Deployment>(
         "SELECT * FROM deployments WHERE env_id = ? AND status IN \
@@ -100,22 +108,25 @@ pub async fn deploy(State(state): State<AppState>, Json(req): Json<DeployRequest
         app_id: app.id,
         env_id: env.id,
         status: "queued".into(),
+        driver: driver.clone(),
         source_dir: source.to_string_lossy().into_owned(),
         build_command: detection.build_command,
         start_command: Some(detection.start_command),
         port: None,
         pid: None,
+        container_id: None,
         restarts: 0,
         created_at: chrono::Utc::now().to_rfc3339(),
         started_at: None,
     };
     sqlx::query(
-        "INSERT INTO deployments (id, app_id, env_id, status, source_dir, build_command, start_command, created_at) \
-         VALUES (?, ?, ?, 'queued', ?, ?, ?, ?)",
+        "INSERT INTO deployments (id, app_id, env_id, status, driver, source_dir, build_command, start_command, created_at) \
+         VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?)",
     )
     .bind(&dep.id)
     .bind(&dep.app_id)
     .bind(&dep.env_id)
+    .bind(&dep.driver)
     .bind(&dep.source_dir)
     .bind(&dep.build_command)
     .bind(&dep.start_command)
@@ -123,7 +134,12 @@ pub async fn deploy(State(state): State<AppState>, Json(req): Json<DeployRequest
     .execute(&state.db)
     .await?;
 
-    logs::system(&state, &dep.id, &format!("queued deployment of '{}' ({} ) into env '{}'", app.name, detection.kind, env.name)).await;
+    logs::system(
+        &state,
+        &dep.id,
+        &format!("queued {} deployment of '{}' ({}) into env '{}'", driver, app.name, detection.kind, env.name),
+    )
+    .await;
 
     let build_cmd = dep.build_command.clone();
     runner::kick_off(state, dep.clone(), build_cmd);
@@ -224,12 +240,13 @@ pub async fn start_deployment(State(state): State<AppState>, Path(id): Path<Stri
     let new_id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now().to_rfc3339();
     sqlx::query(
-        "INSERT INTO deployments (id, app_id, env_id, status, source_dir, build_command, start_command, created_at) \
-         VALUES (?, ?, ?, 'queued', ?, ?, ?, ?)",
+        "INSERT INTO deployments (id, app_id, env_id, status, driver, source_dir, build_command, start_command, created_at) \
+         VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?)",
     )
     .bind(&new_id)
     .bind(&dep.app_id)
     .bind(&dep.env_id)
+    .bind(&dep.driver)
     .bind(&dep.source_dir)
     .bind(&dep.build_command)
     .bind(&dep.start_command)
@@ -249,6 +266,10 @@ pub async fn delete_deployment(State(state): State<AppState>, Path(id): Path<Str
     let dep = find_deployment(&state, &id).await?;
     if dep.is_live() {
         ports::stop(&state, &id).await;
+    }
+    // Docker driver: also remove the container and image (best-effort).
+    if dep.driver == "docker" {
+        crate::deploy::docker::force_remove(&dep).await;
     }
     sqlx::query("DELETE FROM deployments WHERE id = ?").bind(&dep.id).execute(&state.db).await?;
     Ok(StatusCode::NO_CONTENT)

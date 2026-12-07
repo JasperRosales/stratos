@@ -10,15 +10,18 @@ pub struct Config {
     pub api_key: Option<String>,
     /// First port used for deployed apps
     pub port_base: u16,
+    /// Default deployment driver when a deploy request doesn't specify one
+    pub default_driver: String,
 }
 
 impl Config {
-    pub fn from_args(port: u16, db: String, api_key: Option<String>, port_base: u16) -> Self {
+    pub fn from_args(port: u16, db: String, api_key: Option<String>, port_base: u16, default_driver: String) -> Self {
         Self {
             port,
             db_path: PathBuf::from(db),
             api_key,
             port_base,
+            default_driver,
         }
     }
 

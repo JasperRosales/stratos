@@ -67,6 +67,21 @@ pub async fn metrics_loop(state: AppState) {
         .unwrap_or_default();
 
         for dep in live {
+            if dep.driver == "docker" {
+                // Containers report via `docker stats` instead of /proc.
+                if let Some((cpu, mem_mb)) = crate::deploy::docker::container_stats(&dep).await {
+                    sqlx::query("INSERT INTO metrics (deployment_id, cpu_percent, mem_mb, ts) VALUES (?, ?, ?, ?)")
+                        .bind(&dep.id)
+                        .bind(cpu)
+                        .bind(mem_mb)
+                        .bind(chrono::Utc::now().to_rfc3339())
+                        .execute(&state.db)
+                        .await
+                        .ok();
+                }
+                continue;
+            }
+
             let Some(entry) = state.procs.get(&dep.id) else { continue };
             let pid = entry.pid.load(std::sync::atomic::Ordering::Relaxed);
             if pid == 0 {
@@ -118,7 +133,13 @@ pub async fn reconcile_at_boot(state: &AppState) {
     .unwrap_or_default();
 
     for dep in rows {
-        if let Some(pid) = dep.pid {
+        if dep.driver == "docker" {
+            // Containers survive our server (the docker daemon is a separate
+            // process); force-remove any the previous run left behind. The
+            // image is kept so a restart reuses the build cache.
+            tracing::info!(deployment = %dep.id, "removing container from previous server run");
+            crate::deploy::docker::remove_container_only(&dep).await;
+        } else if let Some(pid) = dep.pid {
             if pid > 0 {
                 let marker = format!("STRATOS_DEPLOYMENT_ID={}", dep.id);
                 let environ = std::fs::read_to_string(format!("/proc/{pid}/environ")).unwrap_or_default();

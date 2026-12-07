@@ -12,15 +12,18 @@ use tokio_util::sync::CancellationToken;
 pub struct ProcEntry {
     pub token: CancellationToken,
     pub pid: std::sync::atomic::AtomicU32,
+    /// Container name for docker-driver deployments (None for process driver).
+    pub container: Option<String>,
     #[allow(dead_code)]
     pub port: std::sync::atomic::AtomicU16,
 }
 
 impl ProcEntry {
-    pub fn new(token: CancellationToken, port: u16) -> Arc<Self> {
+    pub fn new(token: CancellationToken, port: u16, container: Option<String>) -> Arc<Self> {
         Arc::new(Self {
             token,
             pid: std::sync::atomic::AtomicU32::new(0),
+            container,
             port: std::sync::atomic::AtomicU16::new(port),
         })
     }

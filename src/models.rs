@@ -23,11 +23,14 @@ pub struct Deployment {
     pub app_id: String,
     pub env_id: String,
     pub status: String,
+    /// "process" or "docker"
+    pub driver: String,
     pub source_dir: String,
     pub build_command: Option<String>,
     pub start_command: Option<String>,
     pub port: Option<i64>,
     pub pid: Option<i64>,
+    pub container_id: Option<String>,
     pub restarts: i64,
     pub created_at: String,
     pub started_at: Option<String>,
@@ -100,6 +103,8 @@ pub struct DeployRequest {
     pub build_command: Option<String>,
     /// Optional override for the start command (auto-detected otherwise)
     pub start_command: Option<String>,
+    /// Deployment driver: "process" (default) or "docker"
+    pub driver: Option<String>,
 }
 
 fn default_env() -> String {

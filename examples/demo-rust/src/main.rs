@@ -3,8 +3,10 @@ use std::net::TcpListener;
 
 fn main() {
     let port: u16 = std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(3000);
-    let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind");
-    println!("demo-rust listening on port {port}");
+    // Containers must bind 0.0.0.0 for port mapping to reach the app.
+    let host = std::env::var("HOST").unwrap_or_else(|_| "0.0.0.0".into());
+    let listener = TcpListener::bind((host.as_str(), port)).expect("bind");
+    println!("demo-rust listening on {host}:{port}");
 
     for stream in listener.incoming() {
         let mut stream = match stream {

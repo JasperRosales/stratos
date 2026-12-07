@@ -36,8 +36,12 @@ enum Command {
         api_key: Option<String>,
         #[arg(long, env = "STRATOS_PORT_BASE", default_value_t = 18080)]
         port_base: u16,
+        /// Default deployment driver for deploys that don't specify one
+        #[arg(long, env = "STRATOS_DRIVER", default_value = "process")]
+        driver: String,
     },
-    /// Deploy an app from a local source directory (auto-detects Node/Rust/Python/static)
+    /// Deploy an app from a local source directory (auto-detects Node/Rust/Python/static).
+    /// Add --docker to build a Docker image and run the app as a container.
     Deploy {
         /// Path to the app's source directory
         source: String,
@@ -49,6 +53,9 @@ enum Command {
         build_command: Option<String>,
         #[arg(long)]
         start_command: Option<String>,
+        /// Build a Docker image and run the app as a container
+        #[arg(long)]
+        docker: bool,
         #[arg(long, default_value = "http://127.0.0.1:7100")]
         host: String,
     },
@@ -102,9 +109,17 @@ enum Command {
 async fn run_client(cmd: Command) -> anyhow::Result<()> {
     match cmd {
         Command::Serve { .. } => unreachable!("handled in main"),
-        Command::Deploy { source, app, env, build_command, start_command, host } => {
+        Command::Deploy { source, app, env, build_command, start_command, docker, host } => {
             let c = client::Client::new(&host);
-            c.deploy_and_wait(&source, &app, &env, build_command.as_deref(), start_command.as_deref()).await?;
+            c.deploy_and_wait(
+                &source,
+                &app,
+                &env,
+                build_command.as_deref(),
+                start_command.as_deref(),
+                if docker { Some("docker") } else { None },
+            )
+            .await?;
         }
         Command::Status { id, host } => {
             let c = client::Client::new(&host);
@@ -132,11 +147,12 @@ async fn run_client(cmd: Command) -> anyhow::Result<()> {
                         }
                         for d in list {
                             println!(
-                                "  {:8}  {}  app={} env={} port={} restarts={}",
+                                "  {:8}  {}  app={} env={} driver={} port={} restarts={}",
                                 d["status"].as_str().unwrap_or("?"),
                                 d["id"].as_str().unwrap_or("?"),
                                 d["app_id"].as_str().unwrap_or("?"),
                                 d["env_id"].as_str().unwrap_or("?"),
+                                d["driver"].as_str().unwrap_or("process"),
                                 d["port"].as_i64().map(|p| p.to_string()).unwrap_or("-".into()),
                                 d["restarts"].as_i64().unwrap_or(0),
                             );
@@ -224,7 +240,7 @@ async fn run_client(cmd: Command) -> anyhow::Result<()> {
 
 impl client::Client {
     pub async fn put_var(&self, env_id: &str, key: &str, value: &str) -> anyhow::Result<()> {
-        self.post(
+        self.put(
             &format!("/api/environments/{env_id}/vars"),
             serde_json::json!({ "key": key, "value": value }),
         )
@@ -238,7 +254,7 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Command::Serve { port, db, api_key, port_base } => {
+        Command::Serve { port, db, api_key, port_base, driver } => {
             tracing_subscriber::fmt()
                 .with_env_filter(
                     tracing_subscriber::EnvFilter::try_from_default_env()
@@ -246,7 +262,7 @@ async fn main() -> anyhow::Result<()> {
                 )
                 .init();
 
-            let cfg = config::Config::from_args(port, db, api_key, port_base);
+            let cfg = config::Config::from_args(port, db, api_key, port_base, driver);
             let pool = db::connect(&cfg).await?;
             let st = state::new(pool, cfg);
             monitor::reconcile_at_boot(&st).await;

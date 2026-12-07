@@ -65,6 +65,35 @@ stratos set-var demo prod APP_NAME=demo-prod
 Explicit overrides: `--build-command "make build" --start-command "./run.sh"`.
 The placeholder `{PORT}` in a start command is replaced with the allocated port.
 
+### Docker deployments
+
+Add `--docker` (or `"driver": "docker"` in the API body) to build a Docker image and
+run the app as a container instead of a local process:
+
+```bash
+stratos deploy examples/demo-node --app demo --env prod --docker
+# → generates a Dockerfile, runs `docker build` (streamed into deployment logs),
+#   then `docker run` mapped to the allocated host port
+```
+
+- **Dockerfile generation**: if the source has no `Dockerfile`, one is generated from
+  the detected stack — Node (`node:22-alpine`), Rust multi-stage
+  (`rust:1-alpine` → `alpine`), Python (`python:3.12-slim`), static (`nginx:alpine`).
+  An existing `Dockerfile` in the source is used as-is.
+- **Same lifecycle everywhere**: containers get the same port allocation, health
+  checks, auto-restart with backoff, replace-on-redeploy and graceful stop as
+  process deployments (`docker stop` → `docker rm`).
+- **Logs**: `docker logs -f` is piped into the same log pipeline (SSE, polling, CLI).
+- **Metrics**: sampled from `docker stats` instead of `/proc`.
+- **Images** are tagged `stratos-local:<deploy-id-8>`; deleting a deployment removes
+  its container and image. Restarting reuses the build cache.
+- **Server restarts**: the Docker daemon outlives Stratos, so boot reconciliation
+  force-removes containers left behind by a previous run (images are kept).
+- Note for containerized apps: bind `0.0.0.0`, not `127.0.0.1`, or the port mapping
+  can't reach the app (the process driver doesn't have this constraint).
+- The server-wide default can be changed with `stratos serve --driver docker`
+  (env `STRATOS_DRIVER`); per-deploy `driver: "process"` overrides it back.
+
 ## Deployment lifecycle
 
 ```
@@ -82,9 +111,11 @@ queued → building → starting → running ⇄ unhealthy
   deployment first (blue/green-lite replacement).
 - **Health checks**: every 10 s, TCP connect to the app port; failure flips the status
   to `unhealthy`, recovery flips it back.
-- **Metrics**: every 5 s, CPU % and RSS (MB) per PID via sysinfo; points retained 24 h.
+- **Metrics**: every 5 s, CPU % and RSS (MB) — via sysinfo for processes, `docker stats`
+  for containers; points retained 24 h.
 - **Boot reconciliation**: on server start, previously "live" deployments are marked
-  `stopped` (their processes died with the old server); restart with `stratos start`.
+  `stopped`; orphaned app processes are killed and leftover containers force-removed.
+  Restart with `stratos start`.
 
 ## API
 
@@ -129,18 +160,19 @@ curl -N http://127.0.0.1:7100/api/deployments/<id>/logs/stream
 
 ## Configuration
 
-| Env var              | Default          | Meaning                          |
-|----------------------|------------------|----------------------------------|
-| `STRATOS_PORT`       | `7100`           | API port                         |
-| `STRATOS_DB`         | `data/stratos.db`| SQLite file (WAL)                |
-| `STRATOS_API_KEY`    | unset (no auth)  | require `X-API-Key`              |
-| `STRATOS_PORT_BASE`  | `18080`          | first app port                   |
+| Env var            | Flag           | Default              | Meaning                                   |
+|--------------------|----------------|----------------------|-------------------------------------------|
+| `STRATOS_PORT`     | `--port`       | `7100`               | API listen port                           |
+| `STRATOS_DB`       | `--db`         | `data/stratos.db`    | SQLite file                               |
+| `STRATOS_API_KEY`  | `--api-key`    | (none)               | require `X-API-Key` on all /api requests  |
+| `STRATOS_PORT_BASE`| `--port-base`  | `18080`              | first port for deployed apps              |
+| `STRATOS_DRIVER`   | `--driver`     | `process`            | default deployment driver (`process`/`docker`) |
 
 ## CLI reference
 
 ```
-stratos serve [--port] [--db] [--api-key] [--port-base]
-stratos deploy <dir> --app NAME [--env prod] [--build-command] [--start-command] [--host]
+stratos serve [--port] [--db] [--api-key] [--port-base] [--driver process|docker]
+stratos deploy <dir> --app NAME [--env prod] [--build-command] [--start-command] [--docker] [--host]
 stratos status [deployment-id] [--host]
 stratos logs <id> [-f] [--tail N] [--host]
 stratos stop <id> [--host]
@@ -159,5 +191,5 @@ cargo build    # release: cargo build --release
 ## Example apps
 
 - `examples/demo-node` — Node http service with a build script (exercises the pipeline)
-- `examples/demo-static` — static site served by python http.server
-- `examples/demo-rust` — plain-TCP Rust binary built with `cargo build --release`
+- `examples/demo-static` — static site served by python http.server (or nginx under Docker)
+- `examples/demo-rust` — plain-TCP Rust binary; binds `HOST` (defaults to `0.0.0.0`, container-safe)

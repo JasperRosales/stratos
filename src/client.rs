@@ -58,6 +58,14 @@ impl Client {
         resp.json().await.context("decoding response")
     }
 
+    pub async fn put(&self, path: &str, body: Value) -> Result<Value> {
+        let resp = self.req(reqwest::Method::PUT, path).json(&body).send().await?;
+        if !resp.status().is_success() {
+            bail!(Self::err_for(resp).await);
+        }
+        resp.json().await.context("decoding response")
+    }
+
     #[allow(dead_code)]
     pub async fn delete(&self, path: &str) -> Result<()> {
         let resp = self.req(reqwest::Method::DELETE, path).send().await?;
@@ -75,6 +83,7 @@ impl Client {
         env: &str,
         build: Option<&str>,
         start: Option<&str>,
+        driver: Option<&str>,
     ) -> Result<()> {
         let body = serde_json::json!({
             "app": app,
@@ -82,6 +91,7 @@ impl Client {
             "source_dir": source,
             "build_command": build,
             "start_command": start,
+            "driver": driver,
         });
         let v = self.post("/api/deployments", body).await?;
         let id = v["deployment"]["id"].as_str().context("missing deployment id")?.to_string();

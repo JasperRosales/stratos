@@ -1,4 +1,5 @@
 pub mod detect;
+pub mod docker;
 pub mod ports;
 pub mod runner;
 

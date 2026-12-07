@@ -43,6 +43,7 @@ pub async fn stop(state: &AppState, deployment_id: &str) -> bool {
     };
     let token = entry.token.clone();
     let pid = entry.pid.load(Ordering::Relaxed);
+    let container = entry.container.clone();
     drop(entry);
 
     token.cancel();
@@ -55,7 +56,13 @@ pub async fn stop(state: &AppState, deployment_id: &str) -> bool {
     }
     // Force-remove if the supervisor is stuck.
     state.procs.remove(deployment_id);
-    if pid > 0 {
+    if let Some(name) = container {
+        // Docker driver: the daemon owns the process tree; force-remove it.
+        let _ = tokio::process::Command::new("docker")
+            .args(["rm", "-f", &name])
+            .output()
+            .await;
+    } else if pid > 0 {
         // Kill the whole group in case the supervisor left it behind.
         unsafe {
             libc::kill(-(pid as i32), libc::SIGKILL);

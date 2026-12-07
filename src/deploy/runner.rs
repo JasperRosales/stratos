@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 /// Build timeout per deployment.
 const BUILD_TIMEOUT: Duration = Duration::from_secs(600);
 /// How long to wait for an app to start accepting TCP connections.
-const START_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const START_TIMEOUT: Duration = Duration::from_secs(30);
 /// Max automatic restarts before marking a deployment `crashed`.
 const MAX_RESTARTS: u32 = 3;
 
@@ -36,7 +36,7 @@ async fn set_pid(state: &AppState, id: &str, pid: i64) {
         .await;
 }
 
-async fn load_env_vars(state: &AppState, env_id: &str) -> Vec<(String, String)> {
+pub(crate) async fn load_env_vars(state: &AppState, env_id: &str) -> Vec<(String, String)> {
     sqlx::query_as::<_, (String, String)>("SELECT key, value FROM env_vars WHERE env_id = ?")
         .bind(env_id)
         .fetch_all(&state.db)
@@ -131,7 +131,7 @@ async fn spawn_app(
     Ok(child)
 }
 
-async fn stream_lines(state: AppState, dep_id: String, stream: &str, reader: impl tokio::io::AsyncRead + Unpin + Send + 'static) {
+pub(crate) async fn stream_lines(state: AppState, dep_id: String, stream: &str, reader: impl tokio::io::AsyncRead + Unpin + Send + 'static) {
     let mut lines = tokio::io::BufReader::new(reader).lines();
     let stream = stream.to_string();
     while let Ok(Some(line)) = lines.next_line().await {
@@ -315,9 +315,33 @@ pub fn kick_off(state: AppState, mut dep: Deployment, build_cmd: Option<String>)
             .await;
 
         let token = CancellationToken::new();
-        let entry = ProcEntry::new(token.clone(), port);
+        let container = (dep.driver == "docker").then(|| super::docker::container_name(&dep));
+        let entry = ProcEntry::new(token.clone(), port, container);
         entry.pid.store(dep.pid.unwrap_or(0) as u32, Ordering::Relaxed);
         state.procs.insert(dep.id.clone(), entry);
+
+        if dep.driver == "docker" {
+            // Docker driver: the "build" step is `docker build` (Dockerfile
+            // generated from the detected stack unless the source has one),
+            // then the container is supervised like a process.
+            match super::docker::build_phase(&state, &dep).await {
+                Ok(()) => {}
+                Err(_) if token.is_cancelled() => {
+                    set_status(&state, &dep.id, "stopped").await;
+                    logs::system(&state, &dep.id, "deployment cancelled during image build").await;
+                    state.procs.remove(&dep.id);
+                    return;
+                }
+                Err(e) => {
+                    logs::system(&state, &dep.id, &format!("image build failed: {e}")).await;
+                    set_status(&state, &dep.id, "failed").await;
+                    state.procs.remove(&dep.id);
+                    return;
+                }
+            }
+            super::docker::supervise_docker(state, dep, port, token).await;
+            return;
+        }
 
         if let Some(build_cmd) = &build_cmd {
             set_status(&state, &dep.id, "building").await;

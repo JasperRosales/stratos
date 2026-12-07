@@ -76,10 +76,9 @@ fn detect_node(dir: &Path) -> Result<Detection> {
     Ok(Detection { kind: "node".into(), build_command, start_command })
 }
 
-fn detect_rust(dir: &Path) -> Result<Detection> {
-    // Find the binary: parse `name = "..."` in [package] from Cargo.toml,
-    // then verify against target/release contents.
-    let cargo_toml = std::fs::read_to_string(dir.join("Cargo.toml"))?;
+/// Parse `[package] name = "..."` from Cargo.toml (also used by the docker driver).
+pub fn cargo_package_name(dir: &Path) -> Option<String> {
+    let cargo_toml = std::fs::read_to_string(dir.join("Cargo.toml")).ok()?;
     let mut package_name: Option<String> = None;
     let mut in_package = false;
     for line in cargo_toml.lines() {
@@ -98,6 +97,27 @@ fn detect_rust(dir: &Path) -> Result<Detection> {
             }
         }
     }
+    package_name
+}
+
+/// Find the python entrypoint (also used by the docker driver).
+pub fn python_entry(dir: &Path) -> Option<String> {
+    ["app.py", "main.py", "server.py", "run.py"]
+        .iter()
+        .map(|f| f.to_string())
+        .chain(
+            dir.file_name()
+                .map(|n| n.to_string_lossy())
+                .map(|name| name.split('.').next().unwrap_or("").to_string())
+                .filter(|stem| !stem.is_empty())
+                .map(|stem| vec![format!("{stem}.py")])
+                .unwrap_or_default(),
+        )
+        .find(|f| dir.join(f).is_file())
+}
+
+fn detect_rust(dir: &Path) -> Result<Detection> {
+    let package_name = cargo_package_name(dir);
 
     let release_dir = dir.join("target/release");
     let mut binary: Option<String> = None;
@@ -147,19 +167,7 @@ fn detect_python(dir: &Path) -> Result<Detection> {
     let has_requirements = dir.join("requirements.txt").is_file();
     let install = has_requirements.then(|| ".venv/bin/pip install -r requirements.txt");
 
-    let entry = ["app.py", "main.py", "server.py", "run.py"]
-        .iter()
-        .find(|f| dir.join(f).is_file())
-        .copied()
-        .or_else(|| {
-            // pyproject with a module: try `<dirname>.py`
-            let stem = dir.file_name()?.to_string_lossy();
-            let candidate = dir.join(format!("{stem}.py"));
-            candidate.is_file().then(|| {
-                let s: &'static str = Box::leak(candidate.to_string_lossy().into_owned().into_boxed_str());
-                s
-            })
-        })
+    let entry = python_entry(dir)
         .context("python project: no app.py/main.py/server.py/run.py entrypoint found")?;
 
     let start_command = if install.is_some() {
