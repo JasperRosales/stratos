@@ -20,6 +20,21 @@ it, and tears it down gracefully.
                             └──────────────────────────────────────────┘
 ```
 
+## Live demo
+
+[**stratos-wydv.onrender.com**](https://stratos-wydv.onrender.com) runs this repo on Render's free plan.
+
+- Open to everyone: [`GET /api`](https://stratos-wydv.onrender.com/api) (endpoint index) and [`GET /api/health`](https://stratos-wydv.onrender.com/api/health).
+- Everything else needs the `X-API-Key` header, because the API runs build and start commands.
+- Free instances sleep when idle, so the first request can take about a minute. The SQLite
+  database lives on the instance's disk and resets on every redeploy.
+- Apps deployed there run inside the instance on internal ports, so only the Stratos API is
+  reachable from outside. The Docker driver isn't available on Render.
+
+To host your own: build with `cargo build --release`, start with
+`./target/release/stratos serve --bind 0.0.0.0 --port $PORT`, point the health check at
+`/api/health`, and set `STRATOS_API_KEY`.
+
 ## Quick start
 
 ```bash
