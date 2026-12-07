@@ -39,6 +39,9 @@ enum Command {
         /// Default deployment driver for deploys that don't specify one
         #[arg(long, env = "STRATOS_DRIVER", default_value = "process")]
         driver: String,
+        /// Address to listen on; 0.0.0.0 accepts outside connections (needed on Render or in a container)
+        #[arg(long, env = "STRATOS_BIND", default_value = "127.0.0.1")]
+        bind: std::net::IpAddr,
     },
     /// Deploy an app from a local source directory (auto-detects Node/Rust/Python/static).
     /// Add --docker to build a Docker image and run the app as a container.
@@ -254,7 +257,7 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Command::Serve { port, db, api_key, port_base, driver } => {
+        Command::Serve { port, db, api_key, port_base, driver, bind } => {
             tracing_subscriber::fmt()
                 .with_env_filter(
                     tracing_subscriber::EnvFilter::try_from_default_env()
@@ -271,7 +274,7 @@ async fn main() -> anyhow::Result<()> {
             tokio::spawn(monitor::metrics_loop(st.clone()));
 
             let app = api::routes(st.clone());
-            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+            let addr = std::net::SocketAddr::from((bind, port));
             let listener = tokio::net::TcpListener::bind(addr).await?;
             tracing::info!("stratos api listening on http://{addr}");
             tracing::info!("app port range starts at {}", st.cfg.public_port());

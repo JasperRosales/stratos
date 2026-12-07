@@ -149,7 +149,9 @@ GET    /api/deployments/{id}/metrics?points=60
 ### Auth
 
 Set `STRATOS_API_KEY=...` on the server (or `--api-key`); every `/api` request must then
-carry `X-API-Key: ...`. The CLI reads `MINICLOUD_API_KEY`.
+carry `X-API-Key: ...`, except `GET /api` (the endpoint index) and `GET /api/health`, which
+stay open for load balancers and health checks. The CLI sends the key from its own
+`STRATOS_API_KEY` environment variable (the older `MINICLOUD_API_KEY` still works).
 
 ### Live logs via SSE
 
@@ -167,11 +169,12 @@ curl -N http://127.0.0.1:7100/api/deployments/<id>/logs/stream
 | `STRATOS_API_KEY`  | `--api-key`    | (none)               | require `X-API-Key` on all /api requests  |
 | `STRATOS_PORT_BASE`| `--port-base`  | `18080`              | first port for deployed apps              |
 | `STRATOS_DRIVER`   | `--driver`     | `process`            | default deployment driver (`process`/`docker`) |
+| `STRATOS_BIND`     | `--bind`       | `127.0.0.1`          | address the API listens on (`0.0.0.0` on Render or in a container) |
 
 ## CLI reference
 
 ```
-stratos serve [--port] [--db] [--api-key] [--port-base] [--driver process|docker]
+stratos serve [--port] [--bind] [--db] [--api-key] [--port-base] [--driver process|docker]
 stratos deploy <dir> --app NAME [--env prod] [--build-command] [--start-command] [--docker] [--host]
 stratos status [deployment-id] [--host]
 stratos logs <id> [-f] [--tail N] [--host]

@@ -12,7 +12,7 @@ impl Client {
     pub fn new(host: &str) -> Self {
         Self {
             base: host.trim_end_matches('/').to_string(),
-            key: std::env::var("MINICLOUD_API_KEY").ok(),
+            key: std::env::var("STRATOS_API_KEY").or_else(|_| std::env::var("MINICLOUD_API_KEY")).ok(),
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(30))
                 .build()

@@ -5,8 +5,8 @@ use axum::http::{header, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
-/// Optional API-key auth: if `MINICLOUD_API_KEY` is set on the server,
-/// every /api request must include a matching `X-API-Key` header.
+/// Optional API-key auth: if `STRATOS_API_KEY` is set on the server, every /api request
+/// except the index and the health check must include a matching `X-API-Key` header.
 pub async fn auth(State(state): State<AppState>, req: Request, next: Next) -> Response {
     if let Some(expected) = &state.cfg.api_key {
         let ok = req
@@ -64,10 +64,12 @@ pub fn routes(state: crate::state::AppState) -> axum::Router {
     use axum::routing::{delete, get, post};
     use axum::middleware;
 
-    let api = axum::Router::new()
-        // platform
+    // Open to everyone, so load balancers (e.g. Render's health check) and visitors can reach them.
+    let public = axum::Router::new()
         .route("/", get(index))
-        .route("/health", get(deployments::health))
+        .route("/health", get(deployments::health));
+
+    let protected = axum::Router::new()
         // apps
         .route("/apps", get(apps::list_apps).post(apps::create_app))
         .route("/apps/{id}", get(apps::get_app).delete(apps::delete_app))
@@ -83,9 +85,9 @@ pub fn routes(state: crate::state::AppState) -> axum::Router {
         .route("/deployments/{id}/logs", get(deployments::get_logs))
         .route("/deployments/{id}/logs/stream", get(deployments::stream_logs))
         .route("/deployments/{id}/metrics", get(deployments::get_metrics))
-        .layer(middleware::from_fn_with_state(state.clone(), auth))
-        .with_state(state);
+        .layer(middleware::from_fn_with_state(state.clone(), auth));
 
-    axum::Router::new().nest("/api", api)
+    let api = public.merge(protected).with_state(state);
+    axum::Router::new().route("/", get(index)).nest("/api", api)
 }
 
