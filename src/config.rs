@@ -35,7 +35,7 @@ pub struct ServeArgs {
     /// Don't bring back the deployments that were running when the server last stopped
     #[arg(long, env = "STRATOS_NO_RESUME", value_parser = FalseyValueParser::new())]
     pub no_resume: bool,
-    /// Public showcase: deploy ./examples on first boot and let visitors read (not change) everything without a key
+    /// Public showcase: deploy the example apps on first boot and let visitors read (not change) everything without a key
     #[arg(long, env = "STRATOS_DEMO", value_parser = FalseyValueParser::new())]
     pub demo: bool,
 }

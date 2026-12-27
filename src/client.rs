@@ -2,16 +2,6 @@ use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use std::time::Duration;
 
-pub struct DeployOptions {
-    pub source: String,
-    pub app: String,
-    pub env: String,
-    pub build_command: Option<String>,
-    pub start_command: Option<String>,
-    pub docker: bool,
-    pub in_place: bool,
-}
-
 pub struct Client {
     base: String,
     key: Option<String>,
@@ -77,25 +67,11 @@ impl Client {
         by_path
     }
 
-    /// Deploy and follow the build until the deployment is live or has ended.
-    pub async fn deploy_and_wait(&self, o: DeployOptions) -> Result<()> {
-        let body = serde_json::json!({
-            "app": o.app,
-            "env": o.env,
-            "source_dir": o.source,
-            "build_command": o.build_command,
-            "start_command": o.start_command,
-            "driver": o.docker.then_some("docker"),
-            "in_place": o.in_place,
-        });
-        let v = self.post("/api/deployments", body).await?;
-        let id = v["deployment"]["id"].as_str().context("missing deployment id")?;
-        println!("deploying  {}", o.source);
-        self.wait_until_live(id, &o.app, &o.env).await
-    }
-
-    pub async fn wait_until_live(&self, id: &str, app: &str, env: &str) -> Result<()> {
-        println!("deployment {id} (app '{app}', env '{env}')");
+    /// Follow a deployment until it is live or has ended.
+    pub async fn wait_until_live(&self, id: &str) -> Result<()> {
+        let dep = self.get(&format!("/api/deployments/{id}")).await?;
+        let name = |key: &str| dep[key].as_str().unwrap_or("?").to_string();
+        println!("deployment {id} (app '{}', env '{}')", name("app_name"), name("env_name"));
         let (mut last, mut last_log) = (String::new(), 0);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(900);
         while tokio::time::Instant::now() < deadline {

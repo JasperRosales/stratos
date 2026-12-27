@@ -39,7 +39,7 @@ pub async fn index() -> Response {
                 "GET /api/environments/{id}/metrics?seconds="
             ],
             "deployments": [
-                "POST /api/deployments (deploy from source dir)",
+                "POST /api/deployments (deploy from a git link)",
                 "GET /api/deployments?app=&env=&status=",
                 "GET/DELETE /api/deployments/{id}",
                 "POST /api/deployments/{id}/stop",

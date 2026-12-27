@@ -9,8 +9,6 @@ pub struct Detection {
     pub kind: String,
     pub build_command: Option<String>,
     pub start_command: String,
-    /// Top-level entries `build_command` recreates, so a snapshot can leave them out
-    pub regenerated: &'static [&'static str],
 }
 
 #[derive(Debug, Deserialize)]
@@ -28,17 +26,12 @@ struct PackageJson {
 /// Explicit overrides win over everything; with a start command, the project
 /// doesn't need to be a type we know.
 pub fn detect(dir: &Path, build_override: Option<&str>, start_override: Option<&str>) -> Result<Detection> {
-    if !dir.is_dir() {
-        bail!("source directory {} does not exist", dir.display());
-    }
-
     let detected = match (detect_stack(dir), start_override) {
         (Ok(d), _) => d,
         (Err(_), Some(start)) => Detection {
             kind: "custom".into(),
             build_command: None,
             start_command: start.to_string(),
-            regenerated: &[],
         },
         (Err(e), None) => return Err(e),
     };
@@ -46,15 +39,8 @@ pub fn detect(dir: &Path, build_override: Option<&str>, start_override: Option<&
     Ok(Detection {
         build_command: build_override.map(str::to_string).or(detected.build_command),
         start_command: start_override.map(str::to_string).unwrap_or(detected.start_command),
-        // We can't know what a custom build relies on being there.
-        regenerated: if build_override.is_some() { &[] } else { detected.regenerated },
         kind: detected.kind,
     })
-}
-
-/// Would this directory be built with cargo?
-pub fn is_cargo(dir: &Path) -> bool {
-    detect_stack(dir).is_ok_and(|d| d.kind == "rust")
 }
 
 fn detect_stack(dir: &Path) -> Result<Detection> {
@@ -69,20 +55,40 @@ fn detect_stack(dir: &Path) -> Result<Detection> {
             kind: "static".into(),
             build_command: None,
             start_command: "python3 -m http.server {PORT} --bind 127.0.0.1".into(),
-            regenerated: &[],
         })
     } else {
         bail!(
-            "could not detect project type in {}; provide start_command explicitly",
-            dir.display()
+            "could not tell what kind of project this is: there is no package.json, Cargo.toml, requirements.txt, \
+             pyproject.toml or index.html; {}",
+            match projects_in(dir).as_slice() {
+                [] => "set a start command".to_string(),
+                found => format!("choose one of its folders ({}) or set a start command", found.join(", ")),
+            }
         )
     }
+}
+
+/// Folders directly in `dir` that could be deployed, to suggest them.
+fn projects_in(dir: &Path) -> Vec<String> {
+    let mut found: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            let has = |file| entry.path().join(file).is_file();
+            ["package.json", "Cargo.toml", "requirements.txt", "pyproject.toml", "index.html"].into_iter().any(has)
+        })
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    found.sort();
+    found.truncate(8);
+    found
 }
 
 fn detect_node(dir: &Path) -> Result<Detection> {
     let raw = std::fs::read_to_string(dir.join("package.json")).context("reading package.json")?;
     let pkg: PackageJson =
-        serde_json::from_str(&raw).with_context(|| format!("parsing {}", dir.join("package.json").display()))?;
+        serde_json::from_str(&raw).context("package.json is not valid")?;
     let scripts = pkg.scripts.unwrap_or_default();
 
     let has_lock = dir.join("package-lock.json").is_file();
@@ -105,8 +111,7 @@ fn detect_node(dir: &Path) -> Result<Detection> {
         format!("node index.js || node {name}.js")
     };
 
-    let regenerated: &[&str] = if build_command.is_some() { &["node_modules"] } else { &[] };
-    Ok(Detection { kind: "node".into(), build_command, start_command, regenerated })
+    Ok(Detection { kind: "node".into(), build_command, start_command })
 }
 
 /// Name of the binary `cargo build` produces: `default-run`, else the first
@@ -132,20 +137,20 @@ pub fn cargo_binary_name(dir: &Path) -> Option<String> {
     default_run.or(bin).or(package)
 }
 
-/// Find the python entrypoint (also used by the docker driver).
-pub fn python_entry(dir: &Path) -> Option<String> {
-    ["app.py", "main.py", "server.py", "run.py"]
-        .iter()
-        .map(|f| f.to_string())
-        .chain(
-            dir.file_name()
-                .map(|n| n.to_string_lossy())
-                .map(|name| name.split('.').next().unwrap_or("").to_string())
-                .filter(|stem| !stem.is_empty())
-                .map(|stem| vec![format!("{stem}.py")])
-                .unwrap_or_default(),
-        )
-        .find(|f| dir.join(f).is_file())
+/// Find the python entrypoint: a usual name, else the only script there is
+/// (also used by the docker driver).
+pub fn python_entry(dir: &Path) -> Result<String> {
+    if let Some(usual) = ["app.py", "main.py", "server.py", "run.py"].into_iter().find(|f| dir.join(f).is_file()) {
+        return Ok(usual.into());
+    }
+    let mut scripts = std::fs::read_dir(dir)?
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".py") && name != "setup.py");
+    match (scripts.next(), scripts.next()) {
+        (Some(only), None) => Ok(only),
+        _ => bail!("python project: there is no app.py, main.py, server.py or run.py; set a start command"),
+    }
 }
 
 fn detect_rust(dir: &Path) -> Result<Detection> {
@@ -154,7 +159,6 @@ fn detect_rust(dir: &Path) -> Result<Detection> {
         kind: "rust".into(),
         build_command: Some("cargo build --release".into()),
         start_command: format!("./target/release/{name}"),
-        regenerated: &["target"],
     })
 }
 
@@ -162,8 +166,7 @@ fn detect_python(dir: &Path) -> Result<Detection> {
     let has_requirements = dir.join("requirements.txt").is_file();
     let install = has_requirements.then_some(".venv/bin/pip install -r requirements.txt");
 
-    let entry = python_entry(dir)
-        .context("python project: no app.py/main.py/server.py/run.py entrypoint found")?;
+    let entry = python_entry(dir)?;
 
     let start_command = if install.is_some() {
         format!(".venv/bin/python {entry}")
@@ -173,7 +176,6 @@ fn detect_python(dir: &Path) -> Result<Detection> {
 
     Ok(Detection {
         kind: "python".into(),
-        regenerated: if install.is_some() { &[".venv"] } else { &[] },
         build_command: install.map(|i| format!("python3 -m venv .venv && {i}")),
         start_command,
     })
@@ -217,7 +219,6 @@ mod tests {
         let d = detect(&dir, Some("make build"), Some("./run.sh")).unwrap();
         assert_eq!(d.build_command.unwrap(), "make build");
         assert_eq!(d.start_command, "./run.sh");
-        assert!(d.regenerated.is_empty());
     }
 
     #[test]
@@ -229,13 +230,36 @@ mod tests {
     }
 
     #[test]
+    fn suggests_folders_when_the_top_is_not_a_project() {
+        let dir = std::env::temp_dir().join("stratos-detect-monorepo");
+        fs::create_dir_all(dir.join("web")).unwrap();
+        fs::create_dir_all(dir.join("docs")).unwrap();
+        fs::write(dir.join("web/index.html"), "").unwrap();
+        let error = detect(&dir, None, None).unwrap_err().to_string();
+        assert!(error.contains("one of its folders (web)"), "{error}");
+    }
+
+    #[test]
+    fn finds_the_python_script() {
+        let dir = std::env::temp_dir().join("stratos-detect-python");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert!(python_entry(&dir).is_err());
+        fs::write(dir.join("shop.py"), "").unwrap();
+        assert_eq!(python_entry(&dir).unwrap(), "shop.py");
+        fs::write(dir.join("tools.py"), "").unwrap();
+        assert!(python_entry(&dir).is_err());
+        fs::write(dir.join("main.py"), "").unwrap();
+        assert_eq!(python_entry(&dir).unwrap(), "main.py");
+    }
+
+    #[test]
     fn installs_dependencies_without_a_build_script() {
         let dir = std::env::temp_dir().join("stratos-detect-node-deps");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("package.json"), r#"{"name":"x","dependencies":{"express":"5"}}"#).unwrap();
         let d = detect(&dir, None, None).unwrap();
         assert_eq!(d.build_command.unwrap(), "npm install");
-        assert_eq!(d.regenerated, ["node_modules"]);
     }
 
     #[test]

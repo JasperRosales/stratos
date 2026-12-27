@@ -187,22 +187,21 @@ function openDeploy(preset = {}) {
   const dialog = $("#deploy-dialog");
   const form = $("form", dialog);
   form.reset();
-  for (const [name, value] of Object.entries(preset)) {
-    if (typeof value === "boolean") form.elements[name].checked = value;
-    else form.elements[name].value = value ?? "";
-  }
+  for (const [name, value] of Object.entries(preset)) form.elements[name].value = value ?? "";
+  $("details", form).open = Boolean(preset.build_command || preset.start_command);
   openDialog(dialog, async (data) => {
     const field = (name) => data.get(name).trim() || null;
     const { deployment } = await api("/deployments", {
       method: "POST",
       body: {
-        source_dir: field("source_dir"),
+        repo: field("repo"),
+        branch: field("branch"),
+        subdir: field("subdir"),
         app: field("app"),
         env: field("env"),
         driver: field("driver"),
         build_command: field("build_command"),
         start_command: field("start_command"),
-        in_place: data.has("in_place"),
       },
     });
     overview = await api("/overview"); // the service may be new, and its page looks it up
@@ -438,8 +437,10 @@ function servicePage(envId) {
         shown && statusMark(shown.status),
         h("div", { class: "actions" },
           canWrite && latest && h("button", {
-            title: `Build ${latest.source_dir} again`,
-            onclick: (e) => act(e.target, () => api("/deployments", { method: "POST", body: { app, env, ...pickFields(latest) } })),
+            title: "Fetch and deploy the newest commit",
+            onclick: (e) => isLink(latest.repo)
+              ? act(e.target, () => api("/deployments", { method: "POST", body: { app, env, ...sourceOf(latest) } }))
+              : openDeploy({ app, env }), // from a folder, by an older version
           }, "Redeploy"),
           canWrite && canRollBack && h("button", { onclick: (e) => act(e.target, post(`/environments/${envId}/rollback`)) }, "Roll back"),
           canWrite && pending && h("button", { onclick: (e) => act(e.target, post(path(pending.id, "/stop"))) }, "Cancel deploy"),
@@ -453,7 +454,7 @@ function servicePage(envId) {
       h("div", { class: "facts" },
         serving ? h("a", { href: url, target: "_blank", rel: "noopener" }, url.replace(/^https?:\/\//, "")) : h("span", {}, "Not serving"),
         shown && h("span", {}, shown.driver === "docker" ? "Docker container" : "Local process"),
-        shown && h("span", {}, "from ", h("code", {}, shown.source_dir)),
+        shown && h("span", {}, "from ", repoLink(shown), shown.branch && [" at ", h("code", {}, shown.branch)]),
         shown?.restarts > 0 && h("span", {}, `restarted ${shown.restarts}×`)),
       ...(serving && ["failed", "crashed"].includes(latest.status)
         ? [h("p", { class: "notice" }, `The newest deploy ${latest.status}. The one before it is still serving.`)]
@@ -466,6 +467,7 @@ function servicePage(envId) {
       h("li", { "aria-current": String(d.id === logId) },
         h("button", { class: "pick", title: "Show its log", onclick: () => ((picked = d.id), refresh()) },
           statusMark(d.status),
+          d.commit_sha && h("span", { class: "commit" }, h("span", { class: "id" }, d.commit_sha.slice(0, 7)), ` ${d.commit_message}`),
           h("span", { class: "when" }, h("span", { class: "id" }, shortId(d.id)), ` · ${ago(d.created_at)}`,
             d.release_id && d.release_id !== d.id && ` · release ${shortId(d.release_id)}`)),
         overview.can_write && !isLive(d) && d.built && d.id !== s.serving?.id
@@ -498,10 +500,9 @@ function servicePage(envId) {
   }
 
   return {
-    // Without the commands: left blank, they are detected afresh.
     preset() {
-      const { source_dir, driver, in_place } = find()?.latest ?? {};
-      return { app, env, ...(source_dir && { source_dir, driver, in_place }) };
+      const latest = find()?.latest;
+      return { app, env, ...(isLink(latest?.repo) && sourceOf(latest)) };
     },
     async update() {
       const s = find();
@@ -521,7 +522,22 @@ function servicePage(envId) {
   };
 }
 
-const pickFields = ({ source_dir, build_command, start_command, driver, in_place }) => ({ source_dir, build_command, start_command, driver, in_place });
+const isLink = (repo) => /^https:\/\//.test(repo ?? "");
+
+/** What was asked for when `d` was deployed; what it left open is decided afresh. */
+const sourceOf = (d) => ({
+  repo: d.repo,
+  branch: d.branch,
+  subdir: d.subdir,
+  driver: d.driver,
+  build_command: d.build_override,
+  start_command: d.start_override,
+});
+
+function repoLink({ repo, subdir }) {
+  const name = repo.replace(/^https:\/\/|\.git$/g, "") + (subdir ? `/${subdir}` : "");
+  return isLink(repo) ? h("a", { href: repo, target: "_blank", rel: "noopener" }, name) : h("code", {}, name);
+}
 
 // ---- metrics ----
 

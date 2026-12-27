@@ -215,6 +215,7 @@ th.number, td.number { text-align: right; font-variant-numeric: tabular-nums; wh
 .history .pick { display: grid; justify-items: start; gap: 1px; min-height: 0; padding: 9px 14px; border: 0; border-radius: 0; background: none; text-align: left; }
 .history .pick:hover { background: var(--hover); }
 .history li[aria-current="true"] { box-shadow: inset 3px 0 var(--accent); }
+.history .commit { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
 .history .when { color: var(--ink-2); font-size: 13px; }
 .history li > .quiet { margin-right: 6px; }
 .vars li { display: flex; align-items: center; gap: 8px; padding: 6px 6px 6px 14px; }
@@ -242,7 +243,6 @@ dialog label input, dialog label select { color: var(--ink); }
 dialog .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 dialog details label { margin-top: 12px; }
 dialog summary { cursor: pointer; color: var(--ink-2); }
-dialog .check { grid-template-columns: auto 1fr; align-items: center; gap: 8px; }
 dialog footer { display: flex; justify-content: flex-end; gap: 8px; }
 .form-error { color: var(--critical-ink); }
 .form-error:empty { display: none; }

@@ -124,7 +124,8 @@ pub fn launch(
 ) -> std::io::Result<Group> {
     // Substitute {PORT} placeholders and export PORT for every app.
     let script = dep.start_command.as_deref().unwrap_or_default().replace("{PORT}", &port.to_string());
-    let mut cmd = shell(&script, Path::new(dep.release_dir.as_deref().unwrap_or(&dep.source_dir)));
+    let dir = dep.release_dir.as_deref().ok_or(std::io::ErrorKind::NotFound)?;
+    let mut cmd = shell(&script, Path::new(dir));
     cmd.stdin(Stdio::null());
     cmd.envs(vars);
     // Last, so that a user's variable can't point the app at the wrong port.

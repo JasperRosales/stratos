@@ -1,12 +1,12 @@
 //! Accepting work: new deployments, relaunches and rollbacks. Everything here
 //! runs under `state.admission`, so concurrent requests are decided one by one.
 
-use crate::deploy::{detect, release, runner};
+use crate::deploy::git::Source;
+use crate::deploy::{release, runner};
 use crate::error::{find_deployment, ApiError, ApiResult};
 use crate::logs;
 use crate::models::{valid_name, App, DeployRequest, Deployment, Environment};
 use crate::state::AppState;
-use std::path::Path;
 use tokio::sync::MutexGuard;
 
 async fn admit(state: &AppState) -> ApiResult<MutexGuard<'_, ()>> {
@@ -19,17 +19,9 @@ async fn admit(state: &AppState) -> ApiResult<MutexGuard<'_, ()>> {
 
 /// Validate a deploy request, record it and start it in the background.
 pub async fn deploy(state: &AppState, req: DeployRequest) -> ApiResult<Deployment> {
-    let app_name = req.app.trim();
-    if app_name.is_empty() {
-        return Err(ApiError::bad_request("app name is required"));
-    }
-
-    // Resolve + validate the source directory.
-    let source = std::fs::canonicalize(&req.source_dir)
-        .map_err(|e| ApiError::bad_request(format!("cannot access source_dir {}: {e}", req.source_dir)))?;
-    if source.parent().is_none() {
-        return Err(ApiError::bad_request("refusing to deploy from filesystem root"));
-    }
+    let source = Source::parse(&req.repo, req.branch.as_deref(), req.subdir.as_deref()).map_err(ApiError::bad_request)?;
+    let given = |value: Option<String>| value.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    let app_name = given(req.app);
 
     // Resolve the deployment driver: request wins, then server default.
     let driver = req.driver.unwrap_or_else(|| state.cfg.default_driver.clone());
@@ -39,17 +31,16 @@ pub async fn deploy(state: &AppState, req: DeployRequest) -> ApiResult<Deploymen
         )));
     }
 
-    // Detect build/start commands (explicit overrides win). A Dockerfile describes
-    // itself, so with one the docker driver doesn't need to recognise the project.
-    let start = match (&req.start_command, driver.as_str()) {
-        (None, "docker") if source.join("Dockerfile").is_file() => Some("(from Dockerfile)"),
-        (start, _) => start.as_deref(),
-    };
-    let detection = detect::detect(&source, req.build_command.as_deref(), start)
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
-
     let _admission = admit(state).await?;
-    let app = find_or_create_app(state, app_name).await?;
+    let app_name = match app_name {
+        Some(name) => name,
+        None => {
+            let name = source.app_name();
+            check_name_is_free(state, &name, &source).await?;
+            name
+        }
+    };
+    let app = find_or_create_app(state, &app_name).await?;
     let env = find_or_create_env(state, &app, req.env.trim()).await?;
 
     let dep = Deployment {
@@ -58,9 +49,15 @@ pub async fn deploy(state: &AppState, req: DeployRequest) -> ApiResult<Deploymen
         env_id: env.id,
         status: "queued".into(),
         driver,
-        source_dir: source.to_string_lossy().into_owned(),
-        build_command: detection.build_command,
-        start_command: Some(detection.start_command),
+        repo: source.repo,
+        branch: source.branch,
+        subdir: source.subdir,
+        commit_sha: None,
+        commit_message: None,
+        build_command: None,
+        start_command: None,
+        build_override: given(req.build_command),
+        start_override: given(req.start_command),
         port: None,
         pid: None,
         container_id: None,
@@ -70,23 +67,22 @@ pub async fn deploy(state: &AppState, req: DeployRequest) -> ApiResult<Deploymen
         release_id: None,
         release_dir: None,
         built: false,
-        in_place: req.in_place,
     };
-    let note = format!("queued {} deployment of '{}' ({}) into env '{}'", dep.driver, app.name, detection.kind, env.name);
+    let note = format!("queued {} deployment of '{}' into env '{}'", dep.driver, app.name, env.name);
     enqueue(state, &dep, &app.name, &env.name, &note).await?;
     Ok(dep)
 }
 
 /// Run an earlier deployment again, as a new one. Its release is reused if it
-/// is still there; otherwise it is rebuilt from the source directory.
+/// is still there; otherwise the same commit is fetched and built again.
 pub async fn relaunch(state: &AppState, id: &str) -> ApiResult<Deployment> {
     let _admission = admit(state).await?;
     let from = find_deployment(state, id).await?;
     if from.is_live() {
         return Err(ApiError::bad_request("deployment is already live"));
     }
-    if from.start_command.is_none() {
-        return Err(ApiError::bad_request("deployment has no start command recorded"));
+    if from.is_from_folder() && !release::exists(&from).await {
+        return Err(ApiError::bad_request("this was deployed from a folder; deploy it again from a git link"));
     }
     copy_of(state, from, "restarted from deployment").await
 }
@@ -154,22 +150,28 @@ async fn copy_of(state: &AppState, from: Deployment, why: &str) -> ApiResult<Dep
 /// Record a deployment and hand it to the engine.
 async fn enqueue(state: &AppState, dep: &Deployment, app: &str, env: &str, note: &str) -> ApiResult<()> {
     sqlx::query(
-        "INSERT INTO deployments (id, app_id, env_id, status, driver, source_dir, build_command, start_command, \
-         created_at, release_id, release_dir, built, in_place) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO deployments (id, app_id, env_id, status, driver, repo, branch, subdir, commit_sha, commit_message, \
+         build_command, start_command, build_override, start_override, created_at, release_id, release_dir, built) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&dep.id)
     .bind(&dep.app_id)
     .bind(&dep.env_id)
     .bind(&dep.status)
     .bind(&dep.driver)
-    .bind(&dep.source_dir)
+    .bind(&dep.repo)
+    .bind(&dep.branch)
+    .bind(&dep.subdir)
+    .bind(&dep.commit_sha)
+    .bind(&dep.commit_message)
     .bind(&dep.build_command)
     .bind(&dep.start_command)
+    .bind(&dep.build_override)
+    .bind(&dep.start_override)
     .bind(&dep.created_at)
     .bind(&dep.release_id)
     .bind(&dep.release_dir)
     .bind(dep.built)
-    .bind(dep.in_place)
     .execute(&state.db)
     .await?;
     logs::system(state, &dep.id, note).await;
@@ -177,6 +179,25 @@ async fn enqueue(state: &AppState, dep: &Deployment, app: &str, env: &str, note:
     runner::launch(state, dep.clone(), app, env);
     runner::set_status(state, &dep.id, "queued").await; // announces it to the dashboard
     Ok(())
+}
+
+/// A name taken from the link must not replace an app that comes from elsewhere:
+/// many repositories are called "api".
+async fn check_name_is_free(state: &AppState, name: &str, source: &Source) -> ApiResult<()> {
+    let taken: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT d.repo, d.subdir FROM deployments d JOIN apps a ON a.id = d.app_id WHERE a.name = ? \
+         ORDER BY d.created_at DESC LIMIT 1",
+    )
+    .bind(name)
+    .fetch_optional(&state.db)
+    .await?;
+    match taken {
+        Some((repo, subdir)) if repo.trim_end_matches(".git") != source.repo.trim_end_matches(".git") || subdir != source.subdir => {
+            let from = subdir.map_or(repo.clone(), |dir| format!("{dir} in {repo}"));
+            Err(ApiError::bad_request(format!("there already is an app '{name}', from {from}; give this one another name")))
+        }
+        _ => Ok(()),
+    }
 }
 
 async fn find_or_create_app(state: &AppState, name: &str) -> ApiResult<App> {
@@ -229,22 +250,25 @@ async fn find_or_create_env(state: &AppState, app: &App, name: &str) -> ApiResul
     Ok(env)
 }
 
-/// `--demo`: on an empty platform, deploy the bundled examples that can run here.
+/// Home of the example apps.
+const EXAMPLES_REPO: &str = env!("CARGO_PKG_REPOSITORY");
+
+/// `--demo`: on an empty platform, deploy the examples that need nothing but Node and Python.
 pub async fn seed_examples(state: &AppState) {
     let apps: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM apps").fetch_one(&state.db).await.unwrap_or(1);
     if apps > 0 {
         return;
     }
     for app in ["demo-node", "demo-static"] {
-        let source_dir = Path::new("examples").join(app).to_string_lossy().into_owned();
         let req = DeployRequest {
-            app: app.into(),
+            repo: EXAMPLES_REPO.into(),
+            branch: None,
+            subdir: Some(format!("examples/{app}")),
+            app: Some(app.into()),
             env: "prod".into(),
-            source_dir,
             build_command: None,
             start_command: None,
             driver: Some("process".into()),
-            in_place: false,
         };
         if let Err(e) = deploy(state, req).await {
             tracing::warn!(app, "could not deploy the example: {}", e.message);

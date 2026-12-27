@@ -4,7 +4,7 @@
 
 use crate::deploy::docker::{self, Container};
 use crate::deploy::process::{self, Group, Ran};
-use crate::deploy::{detect, ports, release};
+use crate::deploy::{detect, git, ports, release};
 use crate::events::Event;
 use crate::gateway::Route;
 use crate::logs;
@@ -13,8 +13,10 @@ use crate::state::{AppState, ProcEntry};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
+/// Limit for each git command that fetches a deployment's source.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(300);
 /// Build timeout per deployment.
 const BUILD_TIMEOUT: Duration = Duration::from_secs(600);
 /// How long to wait for an app to start accepting TCP connections.
@@ -226,43 +228,30 @@ impl Run {
 
     /// Produce this deployment's release and record it.
     async fn build(&mut self) -> Result<(), End> {
-        let source = PathBuf::from(&self.dep.source_dir);
-        let mut run_from = None;
+        if self.dep.is_from_folder() {
+            let why = "this was deployed from a folder, which Stratos no longer does; deploy it again from a git link";
+            return Err(End::Failed(why.into()));
+        }
+        let root = release::create(&self.state, &self.dep.id)
+            .await
+            .map_err(|e| End::Failed(format!("could not create the release: {e}")))?;
+        self.fetch(&root).await?;
+        let (dir, kind) = self.detect(&root).await?;
+
         if self.dep.driver == "docker" {
-            let ran = docker::build(&self.state, &self.dep, BUILD_TIMEOUT, &self.entry.token).await;
+            let ran = docker::build(&self.state, &self.dep, &dir, BUILD_TIMEOUT, &self.entry.token).await;
             self.check_build(ran).await?;
-        } else if self.dep.in_place {
-            self.run_build(&source).await?;
+            release::remove_dir(&self.state, &self.dep.id).await; // the image has it all
         } else {
-            let target = release::dir(&self.state, &self.dep.id);
-            let _ = tokio::fs::remove_dir_all(&target).await; // from an interrupted attempt
-            if detect::is_cargo(&source) {
-                // Compile where the source lives, to keep cargo's incremental cache and
-                // path dependencies working; the release only needs the binaries.
-                self.run_build(&source).await?;
-                self.snapshot(&source, &target, vec!["target", ".git"]).await?;
-                if let Err(e) = release::copy_cargo_binaries(source, target.clone()).await {
-                    return Err(End::Failed(format!("could not copy the binaries: {e}")));
-                }
-            } else {
-                // A custom build command may rely on anything in the directory, so copy it all.
-                let auto = detect::detect(&source, None, None).ok();
-                let skip = match auto {
-                    Some(d) if d.build_command == self.dep.build_command => [d.regenerated, &[".git"]].concat(),
-                    _ => vec![],
-                };
-                self.snapshot(&source, &target, skip).await?;
-                self.run_build(&target).await?;
-            }
-            run_from = Some(target.to_string_lossy().into_owned());
+            self.run_build(&dir, &kind).await?;
+            // Kept until now for builds that ask git for the version. An app may serve its whole directory.
+            let _ = tokio::fs::remove_dir_all(root.join(".git")).await;
+            self.dep.release_dir = Some(dir.to_string_lossy().into_owned());
         }
 
-        self.dep.built = self.dep.driver == "docker" || !self.dep.in_place;
-        self.dep.release_id = self.dep.built.then(|| self.dep.id.clone());
-        self.dep.release_dir = run_from;
-        sqlx::query("UPDATE deployments SET built = ?, release_id = ?, release_dir = ? WHERE id = ?")
-            .bind(self.dep.built)
-            .bind(&self.dep.release_id)
+        self.dep.built = true;
+        self.dep.release_id = Some(self.dep.id.clone());
+        sqlx::query("UPDATE deployments SET built = 1, release_id = id, release_dir = ? WHERE id = ?")
             .bind(&self.dep.release_dir)
             .bind(&self.dep.id)
             .execute(&self.state.db)
@@ -271,38 +260,108 @@ impl Run {
         Ok(())
     }
 
-    async fn snapshot(&self, source: &Path, target: &Path, skip: Vec<&'static str>) -> Result<(), End> {
+    /// Check the source out into `root`. A relaunch gets the commit it ran before,
+    /// a new deployment the newest one of its branch.
+    async fn fetch(&mut self, root: &Path) -> Result<(), End> {
+        let repo = self.dep.repo.clone();
+        let wanted = self.dep.commit_sha.clone().or_else(|| self.dep.branch.clone());
+        let what = match &wanted {
+            Some(name) => format!("{repo} at {name}"),
+            None => repo.clone(),
+        };
+        self.log(&format!("fetching {what}")).await;
         let started = Instant::now();
-        let token = &self.entry.token;
-        let data_dir = self.state.cfg.data_dir.clone();
-        match release::snapshot(source.into(), target.into(), skip, data_dir, token.clone()).await {
-            Ok(copied) => {
-                let size = match copied.bytes {
-                    b @ 0..1_000_000 => format!("{:.1} kB", b as f64 / 1e3),
-                    b => format!("{:.1} MB", b as f64 / 1e6),
-                };
-                self.log(&format!("snapshotted {} files ({size}) in {:.0?}", copied.files, started.elapsed())).await;
-                Ok(())
+        // Not `git clone`, which can't get a single commit by its id.
+        let refused = format!("could not fetch {what}: check the link and the branch, and that the repository is public");
+        self.git(root, &["init", "-q"], "could not create a repository").await?;
+        self.git(root, &["remote", "add", "origin", &repo], "could not use this link").await?;
+        self.git(root, &["fetch", "-q", "--depth=1", "origin", wanted.as_deref().unwrap_or("HEAD")], &refused).await?;
+        self.git(root, &["checkout", "-q", "--detach", "FETCH_HEAD"], "could not check out the source").await?;
+        if root.join(".gitmodules").is_file() {
+            let update = ["submodule", "--quiet", "update", "--init", "--recursive", "--depth=1"];
+            self.git(root, &update, "could not fetch the repository's submodules").await?;
+        }
+
+        if let Some((sha, subject)) = git::head(root).await {
+            self.log(&format!("fetched {} \"{subject}\" in {:.1?}", &sha[..8], started.elapsed())).await;
+            (self.dep.commit_sha, self.dep.commit_message) = (Some(sha), Some(subject));
+        }
+        Ok(())
+    }
+
+    async fn git(&self, dir: &Path, args: &[&str], failure: &str) -> Result<(), End> {
+        let cmd = git::command(dir, args);
+        match process::run(&self.state, &self.dep.id, cmd, FETCH_TIMEOUT, &self.entry.token).await {
+            Ok(Ran::Exited(0)) => Ok(()),
+            Ok(Ran::Exited(_)) => Err(End::Failed(failure.to_string())),
+            Ok(Ran::TimedOut) => Err(End::Failed(format!("{failure} (gave up after {}m)", FETCH_TIMEOUT.as_secs() / 60))),
+            Ok(Ran::Cancelled) => Err(End::Stopped("deployment cancelled while fetching the source")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Err(End::Failed("git is not installed on the server; Stratos needs it to fetch apps".into()))
             }
-            Err(_) if token.is_cancelled() => Err(End::Stopped("deployment cancelled during snapshot")),
-            Err(e) => Err(End::Failed(format!("could not snapshot the source: {e}"))),
+            Err(e) => Err(End::Failed(format!("could not run git: {e}"))),
         }
     }
 
-    async fn run_build(&self, dir: &Path) -> Result<(), End> {
+    /// Find the app in the checkout, settle its commands and record them.
+    /// Returns its directory and the kind of project.
+    async fn detect(&mut self, root: &Path) -> Result<(PathBuf, String), End> {
+        let dir = match &self.dep.subdir {
+            Some(subdir) => root.join(subdir),
+            None => root.to_path_buf(),
+        };
+        if !dir.is_dir() {
+            let subdir = self.dep.subdir.as_deref().unwrap_or_default();
+            return Err(End::Failed(format!("the repository has no folder '{subdir}'")));
+        }
+        // A Dockerfile describes itself, so with one the docker driver doesn't need to recognise the project.
+        let itself = self.dep.driver == "docker" && dir.join("Dockerfile").is_file();
+        let start = self.dep.start_override.as_deref().or(itself.then_some("(from Dockerfile)"));
+        let found = detect::detect(&dir, self.dep.build_override.as_deref(), start)
+            .map_err(|e| End::Failed(format!("{e:#}")))?;
+        self.log(&format!("project type: {}", found.kind)).await;
+
+        (self.dep.build_command, self.dep.start_command) = (found.build_command, Some(found.start_command));
+        sqlx::query(
+            "UPDATE deployments SET commit_sha = ?, commit_message = ?, build_command = ?, start_command = ? WHERE id = ?",
+        )
+        .bind(&self.dep.commit_sha)
+        .bind(&self.dep.commit_message)
+        .bind(&self.dep.build_command)
+        .bind(&self.dep.start_command)
+        .bind(&self.dep.id)
+        .execute(&self.state.db)
+        .await
+        .map_err(|e| End::Failed(format!("could not record the source: {e}")))?;
+        self.status("building").await; // unchanged, but tells the dashboard about the commit
+        Ok((dir, found.kind))
+    }
+
+    async fn run_build(&self, dir: &Path, kind: &str) -> Result<(), End> {
         let Some(script) = self.dep.build_command.as_deref() else {
             self.log("no build step (detected or provided)").await;
             return Ok(());
         };
         self.log(&format!("building: {script}")).await;
         // One pipe for both streams, so errors appear where they happened in the output.
-        let cmd = process::shell(&format!("exec 2>&1\n{script}"), dir);
-        let ran = process::run(&self.state, &self.dep.id, cmd, BUILD_TIMEOUT, &self.entry.token).await;
-        let result = self.check_build(ran).await;
-        if matches!(result, Err(End::Failed(_))) && dir != Path::new(&self.dep.source_dir) {
-            self.log("hint: builds run in a copy of the source; if this one needs files outside it, deploy with --in-place").await;
+        let mut cmd = process::shell(&format!("exec 2>&1\n{script}"), dir);
+        let started = SystemTime::now();
+        // Every deploy is a fresh checkout; without a cache, each would compile all dependencies again.
+        let cache = (kind == "rust").then(|| release::cargo_cache(&self.state, &self.dep.env_id));
+        if let Some(cache) = &cache {
+            if let Err(e) = release::link_cargo_cache(cache, dir).await {
+                return Err(End::Failed(format!("could not set up the build cache: {e}")));
+            }
+            cmd.env("CARGO_TARGET_DIR", cache);
         }
-        result
+        let ran = process::run(&self.state, &self.dep.id, cmd, BUILD_TIMEOUT, &self.entry.token).await;
+        self.check_build(ran).await?;
+        if let Some(cache) = cache {
+            release::take_cargo_binaries(cache, dir.into(), started)
+                .await
+                .map_err(|e| End::Failed(format!("could not copy the binaries: {e}")))?;
+        }
+        Ok(())
     }
 
     async fn check_build<E: std::fmt::Display>(&self, ran: Result<Ran, E>) -> Result<(), End> {
@@ -497,6 +556,9 @@ pub async fn reconcile_at_boot(state: &AppState) -> Vec<Deployment> {
         };
         if dep.is_live() {
             kill_leftovers(&dep).await;
+            if !dep.built {
+                release::remove_dir(state, &dep.id).await; // half a checkout or build
+            }
         }
         let _ = sqlx::query("UPDATE deployments SET status = 'stopped', resume = 0 WHERE id = ?")
             .bind(&dep.id)

@@ -1,9 +1,10 @@
 [package]
 name = "stratos"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "Stratos: mini cloud platform — deploy apps from source, manage environments, stream logs, monitor services."
+description = "Stratos: mini cloud platform — deploy apps from git links, manage environments, stream logs, monitor services."
 license = "MIT"
+repository = "https://github.com/JasperRosales/stratos"
 
 [[bin]]
 name = "stratos"
@@ -29,6 +30,7 @@ hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 libc = "0.2"
+percent-encoding = "2"
 
 [profile.release]
 strip = true

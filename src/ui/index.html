@@ -29,13 +29,21 @@
 
     <dialog id="deploy-dialog" aria-labelledby="deploy-title">
       <form>
-        <h2 id="deploy-title">Deploy from source</h2>
-        <label>Source directory on the server
-          <input name="source_dir" required placeholder="/srv/apps/shop" spellcheck="false" autocomplete="off" />
+        <h2 id="deploy-title">Deploy from git</h2>
+        <label>Link to the repository, or to a folder in it
+          <input name="repo" required inputmode="url" placeholder="https://github.com/you/shop" spellcheck="false" autocomplete="off" />
         </label>
         <div class="pair">
+          <label>Branch, tag or commit
+            <input name="branch" placeholder="Default branch" spellcheck="false" autocomplete="off" />
+          </label>
+          <label>Folder
+            <input name="subdir" placeholder="Top of the repository" spellcheck="false" autocomplete="off" />
+          </label>
+        </div>
+        <div class="pair">
           <label>App
-            <input name="app" required maxlength="64" pattern="[A-Za-z0-9_\-]+" title="Letters, digits, - and _" placeholder="shop" spellcheck="false" autocomplete="off" />
+            <input name="app" maxlength="64" pattern="[A-Za-z0-9_\-]+" title="Letters, digits, - and _" placeholder="Named after the link" spellcheck="false" autocomplete="off" />
           </label>
           <label>Environment
             <input name="env" required maxlength="32" pattern="[A-Za-z0-9_\-]+" title="Letters, digits, - and _" value="prod" spellcheck="false" autocomplete="off" />
@@ -55,10 +63,6 @@
           </label>
           <label>Start command
             <input name="start_command" placeholder="node server.js" spellcheck="false" autocomplete="off" />
-          </label>
-          <label class="check">
-            <input type="checkbox" name="in_place" />
-            Run in the source directory itself (no snapshot, no rollback)
           </label>
         </details>
         <p class="form-error" role="alert"></p>

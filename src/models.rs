@@ -25,9 +25,21 @@ pub struct Deployment {
     pub status: String,
     /// "process" or "docker"
     pub driver: String,
-    pub source_dir: String,
+    /// Git repository (https://); a folder's path in rows from before 0.3
+    pub repo: String,
+    /// Branch, tag or commit asked for (None: the default branch)
+    pub branch: Option<String>,
+    /// Folder of the app inside the repository (None: the top)
+    pub subdir: Option<String>,
+    /// What was checked out
+    pub commit_sha: Option<String>,
+    pub commit_message: Option<String>,
+    /// Commands in use, known once the source has been fetched
     pub build_command: Option<String>,
     pub start_command: Option<String>,
+    /// Commands asked for instead of the detected ones
+    pub build_override: Option<String>,
+    pub start_override: Option<String>,
     pub port: Option<i64>,
     pub pid: Option<i64>,
     pub container_id: Option<String>,
@@ -36,18 +48,21 @@ pub struct Deployment {
     pub started_at: Option<String>,
     /// Deployment whose build produced the artifact this one runs
     pub release_id: Option<String>,
-    /// Snapshot the app runs from (None: docker image, or running in source_dir)
+    /// Directory the app runs in (None: docker image)
     pub release_dir: Option<String>,
     /// The artifact exists, so this can be relaunched without rebuilding
     pub built: bool,
-    /// Build and run directly in source_dir instead of a snapshot
-    pub in_place: bool,
 }
 
 /// SQL list of the statuses for which `Deployment::is_live` is true.
 pub const LIVE: &str = "('queued','building','starting','running','unhealthy')";
 
 impl Deployment {
+    /// Deployed from a folder, by a version that could.
+    pub fn is_from_folder(&self) -> bool {
+        !self.repo.starts_with("https://")
+    }
+
     pub fn is_live(&self) -> bool {
         matches!(
             self.status.as_str(),
@@ -104,22 +119,23 @@ pub struct CreateEnv {
 
 #[derive(Debug, Deserialize)]
 pub struct DeployRequest {
-    /// App name (created automatically if missing)
-    pub app: String,
+    /// Link to a git repository, or to a folder in one on GitHub or GitLab
+    pub repo: String,
+    /// Branch, tag or commit (the link's or the default branch otherwise)
+    pub branch: Option<String>,
+    /// Folder of the app inside the repository (the link's or the top otherwise)
+    pub subdir: Option<String>,
+    /// App name (taken from the link if missing; created if new)
+    pub app: Option<String>,
     /// Environment name within the app, e.g. "prod", "staging" (created if missing)
     #[serde(default = "default_env")]
     pub env: String,
-    /// Absolute or relative path to the app's source directory
-    pub source_dir: String,
     /// Optional override for the build command (auto-detected otherwise)
     pub build_command: Option<String>,
     /// Optional override for the start command (auto-detected otherwise)
     pub start_command: Option<String>,
     /// Deployment driver: "process" (default) or "docker"
     pub driver: Option<String>,
-    /// Build and run in source_dir itself rather than an immutable snapshot
-    #[serde(default)]
-    pub in_place: bool,
 }
 
 fn default_env() -> String {
