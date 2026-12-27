@@ -56,6 +56,8 @@ pub struct AppStateInner {
     pub events: broadcast::Sender<Event>,
     /// App ports currently leased (see `deploy::ports`)
     pub ports: Arc<Mutex<HashSet<u16>>>,
+    /// One permit per build that may run at the same time
+    pub builds: tokio::sync::Semaphore,
     /// Serialises the decisions about which deployment owns an environment.
     pub admission: tokio::sync::Mutex<()>,
     /// Cancelled when the server begins shutting down.
@@ -68,6 +70,7 @@ pub type AppState = Arc<AppStateInner>;
 pub async fn new(db: SqlitePool, cfg: Config) -> anyhow::Result<AppState> {
     let logs = LogHub::start(db.clone()).await?;
     Ok(Arc::new(AppStateInner {
+        builds: tokio::sync::Semaphore::new(cfg.max_builds),
         db,
         cfg,
         procs: DashMap::new(),

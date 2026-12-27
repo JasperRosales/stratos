@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
+use tokio::sync::SemaphorePermit;
 
 /// Limit for each git command that fetches a deployment's source.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(300);
@@ -239,6 +240,7 @@ impl Run {
         let (dir, kind) = self.detect(&root).await?;
 
         if self.dep.driver == "docker" {
+            let _turn = self.turn_to_build().await?;
             let ran = docker::build(&self.state, &self.dep, &dir, BUILD_TIMEOUT, &self.entry.token).await;
             self.check_build(ran).await?;
             release::remove_dir(&self.state, &self.dep.id).await; // the image has it all
@@ -337,14 +339,29 @@ impl Run {
         Ok((dir, found.kind))
     }
 
+    /// Builds take all the CPU and memory they can get. Too many at once would starve
+    /// the running apps, or bring down a small server.
+    async fn turn_to_build(&self) -> Result<SemaphorePermit<'_>, End> {
+        if let Ok(turn) = self.state.builds.try_acquire() {
+            return Ok(turn);
+        }
+        self.log("waiting for another build to finish").await;
+        tokio::select! {
+            _ = self.entry.token.cancelled() => Err(End::Stopped("deployment cancelled while waiting to build")),
+            turn = self.state.builds.acquire() => Ok(turn.expect("the semaphore is never closed")),
+        }
+    }
+
     async fn run_build(&self, dir: &Path, kind: &str) -> Result<(), End> {
         let Some(script) = self.dep.build_command.as_deref() else {
             self.log("no build step (detected or provided)").await;
             return Ok(());
         };
+        let _turn = self.turn_to_build().await?;
         self.log(&format!("building: {script}")).await;
         // One pipe for both streams, so errors appear where they happened in the output.
         let mut cmd = process::shell(&format!("exec 2>&1\n{script}"), dir);
+        process::low_priority(&mut cmd);
         let started = SystemTime::now();
         // Every deploy is a fresh checkout; without a cache, each would compile all dependencies again.
         let cache = (kind == "rust").then(|| release::cargo_cache(&self.state, &self.dep.env_id));

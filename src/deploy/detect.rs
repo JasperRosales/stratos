@@ -164,11 +164,14 @@ fn detect_rust(dir: &Path) -> Result<Detection> {
 
 fn detect_python(dir: &Path) -> Result<Detection> {
     let has_requirements = dir.join("requirements.txt").is_file();
-    let install = has_requirements.then_some(".venv/bin/pip install -r requirements.txt");
+    // uv does the same as pip, many times faster, but isn't installed everywhere.
+    let install = "if command -v uv >/dev/null; \
+                   then uv venv --python \"$(command -v python3)\" .venv && uv pip install --python .venv/bin/python -r requirements.txt; \
+                   else python3 -m venv .venv && .venv/bin/pip install -r requirements.txt; fi";
 
     let entry = python_entry(dir)?;
 
-    let start_command = if install.is_some() {
+    let start_command = if has_requirements {
         format!(".venv/bin/python {entry}")
     } else {
         format!("python3 {entry}")
@@ -176,7 +179,7 @@ fn detect_python(dir: &Path) -> Result<Detection> {
 
     Ok(Detection {
         kind: "python".into(),
-        build_command: install.map(|i| format!("python3 -m venv .venv && {i}")),
+        build_command: has_requirements.then(|| install.to_string()),
         start_command,
     })
 }

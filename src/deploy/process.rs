@@ -25,6 +25,17 @@ pub fn shell(script: &str, dir: &Path) -> Command {
     cmd
 }
 
+/// Let everything else go first when the CPU is busy: builds must not slow down the apps.
+pub fn low_priority(cmd: &mut Command) {
+    // SAFETY: nice() is a plain system call, fine between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::nice(10);
+            Ok(())
+        });
+    }
+}
+
 /// A child leading its own process group, with its output captured into the
 /// deployment's log. The group is what lets us signal the whole tree (npm → node, venv…).
 pub struct Group {

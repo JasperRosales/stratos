@@ -448,6 +448,27 @@ async fn concurrent_deploys_get_their_own_ports() {
 }
 
 #[tokio::test]
+async fn builds_take_turns_and_let_the_apps_go_first() {
+    let p = Platform::start(&["--max-builds", "1"]).await;
+    let source = p.web_app("x");
+    let busy = p.dir.join("busy"); // mkdir fails if another build is in there
+    let build = format!("mkdir {0} && sleep 0.3 && rmdir {0} && nice > build-nice", busy.display());
+    let more = json!({ "build_command": build, "start_command": "nice > app-nice; exec python3 app.py" });
+    let ids = futures::future::join_all((0..3).map(|i| p.deploy(["a", "b", "c"][i], &source, more.clone()))).await;
+    // One that is cancelled while it waits must not hold up the others.
+    let cancelled = p.deploy("d", &source, more.clone()).await;
+    p.call("POST", &format!("/api/deployments/{cancelled}/stop"), None).await;
+    p.wait(&cancelled, &["stopped"]).await;
+    for id in &ids {
+        let dep = p.wait(id, &["running", "failed"]).await;
+        assert_eq!(dep["status"], "running", "{:#?}", p.logs(id).await);
+        let read = |file| std::fs::read_to_string(p.dir.join("data/releases").join(id).join(file)).unwrap();
+        let (build, app): (i32, i32) = (read("build-nice").trim().parse().unwrap(), read("app-nice").trim().parse().unwrap());
+        assert_eq!(build, (app + 10).min(19));
+    }
+}
+
+#[tokio::test]
 async fn logs_are_complete_ordered_and_streamed() {
     let p = Platform::start(&[]).await;
     let script = r#"

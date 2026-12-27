@@ -137,7 +137,7 @@ what lets the current version keep running while the next one is built, and what
 |---------------------------------|-----------------------------------------|----------------------------------|
 | `package.json`                  | `npm ci/install` (if there are dependencies) + `npm run build` (if any) | `npm start` or `node <main>` |
 | `Cargo.toml`                    | `cargo build --release`                 | `target/release/<bin>`           |
-| `requirements.txt`/`pyproject.toml` | `python3 -m venv .venv` + pip install | `.venv/bin/python <entry>`: `app.py`, `main.py`, `server.py`, `run.py` or the only script |
+| `requirements.txt`/`pyproject.toml` | a virtual environment + `uv pip install` if the server has [uv](https://docs.astral.sh/uv/) (about 5× faster), else `pip install` | `.venv/bin/python <entry>`: `app.py`, `main.py`, `server.py`, `run.py` or the only script |
 | `index.html` only               | —                                       | `python3 -m http.server {PORT}`  |
 
 Explicit overrides: `--build-command "make build" --start-command "./run.sh"`.
@@ -183,6 +183,8 @@ queued → building → starting → running ⇄ unhealthy
 
 - **Taking over**: when a deployment first accepts connections, the environment's traffic
   switches to it. The one it replaces gets up to 10 s to finish the requests it already has.
+- **Building**: half as many builds as there are CPU cores run at once (`--max-builds`); the rest
+  wait. They run at low priority, so that apps stay responsive meanwhile.
 - **Superseding**: a newer deploy cancels any older one that hasn't started serving yet.
 - **Stopping**: SIGTERM to the whole process group, SIGKILL after 5 s.
 - **Restarting**: up to 3 times in a row; staying up for a minute starts the count afresh.
@@ -238,6 +240,15 @@ carry `X-API-Key: ...`, except `GET /api` (the endpoint index) and `GET /api/hea
 stay open for load balancers and health checks. The CLI sends the key from its own
 `STRATOS_API_KEY` environment variable (the older `MINICLOUD_API_KEY` still works).
 
+### Only deploy code you trust
+
+- **The API key is all-powerful**: whoever has it can run any command on the server.
+- **Local processes aren't isolated.** Apps and their builds run as the user Stratos runs as. They
+  can read that user's files, including the database with every app's variables (stored
+  unencrypted) and the other apps' releases.
+- **`--docker` isolates the running app**, though not its limits: nothing caps an app's memory or CPU.
+- Stratos speaks plain HTTP. On the internet, put it behind something that adds HTTPS, as Render does.
+
 ### Live logs via SSE
 
 ```bash
@@ -260,6 +271,7 @@ Reconnecting with `Last-Event-ID` resumes after that line, without gaps or repea
 | `STRATOS_BIND`     | `--bind`       | `127.0.0.1`          | address to listen on (`0.0.0.0` on Render or in a container) |
 | `STRATOS_DOMAIN`   | `--domain`     | `localhost`          | apps are served at `<app>.<domain>`       |
 | `STRATOS_KEEP_RELEASES` | `--keep-releases` | `5`          | releases kept per environment for rollback |
+| `STRATOS_MAX_BUILDS` | `--max-builds` | half the CPU cores | builds that may run at the same time     |
 | `STRATOS_RESTART_BACKOFF_MS` | `--restart-backoff-ms` | `2000` | delay before the first restart; doubles each time |
 | `STRATOS_NO_RESUME` | `--no-resume` | off                  | don't bring running apps back after a server restart |
 | `STRATOS_DEMO`     | `--demo`       | off                  | deploy the examples on first boot; read-only access without a key |
