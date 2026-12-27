@@ -5,6 +5,7 @@ use crate::deploy::{runner, submit};
 use crate::state::AppState;
 use crate::{api, db, monitor, state};
 use anyhow::Context;
+use axum::serve::ListenerExt;
 use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -29,6 +30,11 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     tokio::spawn(monitor::metrics_loop(st.clone()));
     tokio::spawn(monitor::prune_loop(st.clone()));
 
+    // Without this, Nagle's algorithm and delayed ACKs add 40 ms to every proxied response
+    // whose headers and body are written separately.
+    let listener = listener.tap_io(|socket| {
+        let _ = socket.set_nodelay(true);
+    });
     let app = api::routes(st.clone()).into_make_service_with_connect_info::<SocketAddr>();
     let server = axum::serve(listener, app).with_graceful_shutdown(st.shutdown.clone().cancelled_owned());
     let mut server = tokio::spawn(server.into_future());

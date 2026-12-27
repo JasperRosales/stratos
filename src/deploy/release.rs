@@ -5,6 +5,7 @@
 use crate::models::Deployment;
 use crate::state::AppState;
 use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use tokio_util::sync::CancellationToken;
 
@@ -30,7 +31,11 @@ pub async fn snapshot(
     tokio::task::spawn_blocking(move || {
         let mut copied = Copied::default();
         let skip: Vec<PathBuf> = skip.iter().map(|name| src.join(name)).chain([data_dir]).collect();
-        std::fs::create_dir_all(dst.parent().unwrap_or(&dst))?;
+        if let Some(releases) = dst.parent() {
+            std::fs::create_dir_all(releases)?;
+            // The source may hold secrets (.env) behind a private parent directory; so must the copy.
+            std::fs::set_permissions(releases, std::fs::Permissions::from_mode(0o700))?;
+        }
         copy_dir(&src, &dst, &skip, &cancel, &mut copied)?;
         Ok(copied)
     })
@@ -67,14 +72,12 @@ fn copy_dir(src: &Path, dst: &Path, skip: &[PathBuf], cancel: &CancellationToken
         })?;
     }
     // Last, and always writable for us: a read-only copy couldn't be built in or deleted.
-    use std::os::unix::fs::PermissionsExt;
     let mode = std::fs::metadata(src)?.permissions().mode();
     std::fs::set_permissions(dst, std::fs::Permissions::from_mode(mode | 0o700))
 }
 
 /// Copy the executables cargo left in `src/target/{release,debug}` into the release.
 pub async fn copy_cargo_binaries(src: PathBuf, dst: PathBuf) -> io::Result<u64> {
-    use std::os::unix::fs::PermissionsExt;
     tokio::task::spawn_blocking(move || {
         let mut count = 0;
         for profile in ["target/release", "target/debug"] {
@@ -173,6 +176,7 @@ mod tests {
         assert_eq!(copied, Copied { files: 2, bytes: 6 });
         assert!(dst.join("lib/node_modules/kept/x").is_file());
         assert!(!dst.join("node_modules").exists() && !dst.join("data").exists());
+        assert_eq!(fs::metadata(dst.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
         assert_eq!(fs::read_link(dst.join("link.js")).unwrap(), Path::new("app.js"));
 
         token.cancel();

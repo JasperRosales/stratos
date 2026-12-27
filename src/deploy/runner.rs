@@ -152,9 +152,10 @@ async fn wait_until_ready(port: u16, container: bool) {
 }
 
 /// The app, under whichever driver runs it.
+#[allow(clippy::large_enum_variant)] // there is only one per deployment
 enum Instance {
     Process(Group),
-    Container(Box<Container>),
+    Container(Container),
 }
 
 impl Instance {
@@ -408,7 +409,7 @@ impl Run {
                 .bind(&self.dep.id)
                 .execute(&self.state.db)
                 .await;
-            return Ok(Instance::Container(Box::new(container)));
+            return Ok(Instance::Container(container));
         }
 
         self.log(&format!("starting: {} (port {port})", self.dep.start_command.as_deref().unwrap_or_default())).await;

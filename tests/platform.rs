@@ -430,3 +430,128 @@ async fn metrics_cover_the_real_app_and_its_traffic() {
     assert!(rows.iter().any(|r| r["mem_mb"].as_f64().unwrap() > 80.0), "{rows:?}");
     assert!(rows.iter().any(|r| r["p95_ms"].as_f64().is_some_and(|ms| ms > 0.0)), "{rows:?}");
 }
+
+#[tokio::test]
+async fn the_gateway_routes_by_host_and_by_path() {
+    use std::io::{Read, Write};
+    // Speaks raw HTTP: reports the request head, redirects, or upgrades to an echo.
+    let app = r#"
+import os, socket, threading
+def serve(c):
+    head = b""
+    while b"\r\n\r\n" not in head: head += c.recv(4096)
+    path = head.split()[1]
+    if b"upgrade: echo" in head.lower():
+        c.sendall(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n")
+        while data := c.recv(100): c.sendall(b"echo " + data)
+    elif path == b"/old": c.sendall(b"HTTP/1.1 302 Found\r\nLocation: /new\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    else: c.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: %d\r\n\r\n" % len(head) + head)
+    c.close()
+s = socket.create_server(("127.0.0.1", int(os.environ["PORT"])))
+while True: threading.Thread(target=serve, args=(s.accept()[0],), daemon=True).start()
+"#;
+    let p = Platform::start(&[]).await;
+    let source = p.source("raw", &[("app.py", app)]);
+    p.deploy_live("Raw", &source, json!({})).await;
+    p.deploy_live("Raw", &source, json!({ "env": "staging" })).await;
+    let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    let fetch = |path: &str, host: &str| http.get(p.url(path)).header("Host", host).send();
+
+    // By host the app is a site of its own, API paths included; prod has the short name.
+    for host in ["raw.localhost", "raw--staging.localhost:7100"] {
+        let res = fetch("/api/a%2Fb?q=1", host).await.unwrap();
+        assert!(!res.headers().contains_key("content-security-policy"));
+        let head = res.text().await.unwrap().to_lowercase();
+        assert!(head.starts_with("get /api/a%2fb?q=1 http/1.1"), "{head}");
+        assert!(head.contains(&format!("host: {host}")) && head.contains("x-forwarded-for: 127.0.0.1"), "{head}");
+    }
+    assert_eq!(fetch("/api/health", "other.localhost").await.unwrap().status(), 404);
+
+    // By path it shares our origin, so it is sandboxed, and its redirects stay inside it.
+    let local = format!("127.0.0.1:{}", p.port);
+    let res = fetch("/run/Raw/prod/x/y?z=/", &local).await.unwrap();
+    let csp = res.headers()["content-security-policy"].to_str().unwrap().to_string();
+    assert!(csp.starts_with("sandbox ") && !csp.contains("allow-same-origin"), "{csp}");
+    let head = res.text().await.unwrap().to_lowercase();
+    assert!(head.starts_with("get /x/y?z=/ http/1.1") && head.contains("x-forwarded-prefix: /run/raw/prod"), "{head}");
+    assert_eq!(fetch("/run/Raw/prod/old", &local).await.unwrap().headers()["location"], "/run/Raw/prod/new");
+    assert_eq!(fetch("/run/Raw/prod?a=b", &local).await.unwrap().headers()["location"], "/run/Raw/prod/?a=b");
+
+    // Upgraded connections (WebSocket) are piped through.
+    let port = p.port;
+    let echoed = tokio::task::spawn_blocking(move || {
+        let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        c.write_all(b"GET / HTTP/1.1\r\nHost: raw.localhost\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n").unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            c.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        assert!(head.starts_with(b"HTTP/1.1 101"));
+        c.write_all(b"hi").unwrap();
+        let mut reply = [0; 7];
+        c.read_exact(&mut reply).unwrap();
+        reply
+    });
+    assert_eq!(&echoed.await.unwrap(), b"echo hi");
+}
+
+#[tokio::test]
+async fn the_gateway_adds_no_noticeable_latency() {
+    use std::io::{Read, Write};
+    // A chunked response, as Node sends, goes out in several small writes.
+    let app = r#"
+import http.server, os
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version, disable_nagle_algorithm = "HTTP/1.1", True
+    def do_GET(self):
+        self.send_response(200); self.send_header("Transfer-Encoding", "chunked"); self.end_headers()
+        self.wfile.write(b"1\r\nx\r\n"); self.wfile.write(b"0\r\n\r\n")
+    def log_message(self, *a): pass
+http.server.ThreadingHTTPServer(("127.0.0.1", int(os.environ["PORT"])), H).serve_forever()
+"#;
+    let p = Platform::start(&[]).await;
+    let source = p.source("chunked", &[("app.py", app)]);
+    p.deploy_live("web", &source, json!({})).await;
+    let port = p.port;
+    // One keep-alive connection with default socket options, where 40 ms per
+    // request of delayed ACKs would show.
+    let median = tokio::task::spawn_blocking(move || {
+        let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut times: Vec<Duration> = (0..51)
+            .map(|_| {
+                let begun = Instant::now();
+                c.write_all(b"GET /run/web/prod/ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+                let (mut reply, mut chunk) = (Vec::new(), [0; 1024]);
+                while !reply.ends_with(b"\r\n0\r\n\r\n") {
+                    let n = c.read(&mut chunk).unwrap();
+                    assert!(n > 0, "connection closed");
+                    reply.extend_from_slice(&chunk[..n]);
+                }
+                begun.elapsed()
+            })
+            .collect();
+        times.sort();
+        times[25]
+    });
+    let median = median.await.unwrap();
+    assert!(median < Duration::from_millis(20), "median {median:?}");
+}
+
+#[tokio::test]
+async fn browsers_get_the_dashboard_and_other_clients_the_index() {
+    let p = Platform::start(&[]).await;
+    assert_eq!(p.get("/").await["name"], "stratos");
+    let page = p.http.get(p.url("/")).header("Accept", "text/html,*/*").send().await.unwrap();
+    assert!(page.headers()["content-security-policy"].to_str().unwrap().contains("script-src 'self'"));
+    let html = page.text().await.unwrap();
+    for asset in ["/assets/app.css", "/assets/app.js"] {
+        assert!(html.contains(asset));
+        let first = p.http.get(p.url(asset)).send().await.unwrap();
+        assert_eq!(first.status(), 200);
+        let again = p.http.get(p.url(asset)).header("If-None-Match", &first.headers()["etag"]).send().await.unwrap();
+        assert_eq!(again.status(), 304);
+    }
+}

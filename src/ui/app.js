@@ -340,7 +340,7 @@ function overviewPage() {
         total("Up", up, `of ${services.length}`),
         total("Requests", compact.format(requests), "last 5 min"),
         total("CPU", percent(sum((s) => last(s)?.cpu_percent ?? 0)), "of one core"),
-        total("Memory", megabytes(sum((s) => last(s)?.mem_mb ?? 0)), "in use")),
+        total("Memory", megabytes(sum((s) => last(s)?.mem_mb ?? 0)), "")),
       h("div", { class: "services" },
         h("table", {},
           h("thead", {},
