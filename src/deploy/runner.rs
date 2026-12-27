@@ -276,9 +276,11 @@ impl Run {
         let data_dir = self.state.cfg.data_dir.clone();
         match release::snapshot(source.into(), target.into(), skip, data_dir, token.clone()).await {
             Ok(copied) => {
-                let mb = copied.bytes as f64 / 1e6;
-                let took = started.elapsed().as_secs_f64();
-                self.log(&format!("snapshotted {} files ({mb:.1} MB) in {took:.2}s", copied.files)).await;
+                let size = match copied.bytes {
+                    b @ 0..1_000_000 => format!("{:.1} kB", b as f64 / 1e3),
+                    b => format!("{:.1} MB", b as f64 / 1e6),
+                };
+                self.log(&format!("snapshotted {} files ({size}) in {:.0?}", copied.files, started.elapsed())).await;
                 Ok(())
             }
             Err(_) if token.is_cancelled() => Err(End::Stopped("deployment cancelled during snapshot")),
@@ -292,7 +294,8 @@ impl Run {
             return Ok(());
         };
         self.log(&format!("building: {script}")).await;
-        let cmd = process::shell(script, dir);
+        // One pipe for both streams, so errors appear where they happened in the output.
+        let cmd = process::shell(&format!("exec 2>&1\n{script}"), dir);
         let ran = process::run(&self.state, &self.dep.id, cmd, BUILD_TIMEOUT, &self.entry.token).await;
         let result = self.check_build(ran).await;
         if matches!(result, Err(End::Failed(_))) && dir != Path::new(&self.dep.source_dir) {

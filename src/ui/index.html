@@ -1,1 +1,97 @@
-<!doctype html><title>Stratos</title>
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Stratos</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='%23257de0'%3E%3Crect x='5' y='2' width='9' height='3' rx='1.5'/%3E%3Crect x='1' y='6.5' width='13' height='3' rx='1.5' opacity='.7'/%3E%3Crect x='3' y='11' width='8' height='3' rx='1.5' opacity='.45'/%3E%3C/svg%3E" />
+    <link rel="stylesheet" href="/assets/app.css" />
+    <script type="module" src="/assets/app.js"></script>
+  </head>
+  <body>
+    <header class="top">
+      <a class="brand" href="#/">
+        <svg viewBox="0 0 16 16" aria-hidden="true">
+          <rect x="5" y="2" width="9" height="3" rx="1.5" />
+          <rect x="1" y="6.5" width="13" height="3" rx="1.5" />
+          <rect x="3" y="11" width="8" height="3" rx="1.5" />
+        </svg>
+        Stratos
+      </a>
+      <span id="connection" role="status"></span>
+      <span class="spacer"></span>
+      <button id="key-button" class="quiet" hidden></button>
+      <button id="deploy-button" class="primary" hidden>Deploy</button>
+    </header>
+
+    <main id="view"></main>
+    <div id="toasts" role="alert"></div>
+
+    <dialog id="deploy-dialog" aria-labelledby="deploy-title">
+      <form>
+        <h2 id="deploy-title">Deploy from source</h2>
+        <label>Source directory on the server
+          <input name="source_dir" required placeholder="/srv/apps/shop" spellcheck="false" autocomplete="off" />
+        </label>
+        <div class="pair">
+          <label>App
+            <input name="app" required maxlength="64" pattern="[A-Za-z0-9_\-]+" title="Letters, digits, - and _" placeholder="shop" spellcheck="false" autocomplete="off" />
+          </label>
+          <label>Environment
+            <input name="env" required maxlength="32" pattern="[A-Za-z0-9_\-]+" title="Letters, digits, - and _" value="prod" spellcheck="false" autocomplete="off" />
+          </label>
+        </div>
+        <label>Run as
+          <select name="driver">
+            <option value="">Server default</option>
+            <option value="process">Local process</option>
+            <option value="docker">Docker container</option>
+          </select>
+        </label>
+        <details>
+          <summary>Override what is detected</summary>
+          <label>Build command
+            <input name="build_command" placeholder="npm ci &amp;&amp; npm run build" spellcheck="false" autocomplete="off" />
+          </label>
+          <label>Start command
+            <input name="start_command" placeholder="node server.js" spellcheck="false" autocomplete="off" />
+          </label>
+          <label class="check">
+            <input type="checkbox" name="in_place" />
+            Run in the source directory itself (no snapshot, no rollback)
+          </label>
+        </details>
+        <p class="form-error" role="alert"></p>
+        <footer>
+          <button type="button" data-close>Cancel</button>
+          <button class="primary">Deploy</button>
+        </footer>
+      </form>
+    </dialog>
+
+    <dialog id="key-dialog" aria-labelledby="key-title">
+      <form>
+        <h2 id="key-title">API key</h2>
+        <label>The server's <code>STRATOS_API_KEY</code>
+          <input name="key" type="password" required autocomplete="current-password" />
+        </label>
+        <p class="form-error" role="alert"></p>
+        <footer>
+          <button type="button" data-close>Cancel</button>
+          <button class="primary">Unlock</button>
+        </footer>
+      </form>
+    </dialog>
+
+    <dialog id="confirm-dialog" aria-labelledby="confirm-title">
+      <form>
+        <h2 id="confirm-title"></h2>
+        <p id="confirm-text"></p>
+        <footer>
+          <button type="button" data-close>Cancel</button>
+          <button class="danger"></button>
+        </footer>
+      </form>
+    </dialog>
+  </body>
+</html>

@@ -298,12 +298,12 @@ pub async fn image_exists(dep: &Deployment) -> bool {
         .is_ok_and(|out| out.status.success())
 }
 
-/// CPU% and memory (MB) of several containers, from a single `docker stats` call.
-/// Returns (container name, cpu, memory).
-pub async fn stats(names: &[String]) -> Vec<(String, f64, f64)> {
+/// CPU% and memory (MB) of every running container, from a single `docker stats` call.
+/// Returns (container name, cpu, memory). Asking for ours by name would fail for all of
+/// them whenever one has just exited.
+pub async fn stats() -> Vec<(String, f64, f64)> {
     let out = Command::new("docker")
         .args(["stats", "--no-stream", "--format", "{{.Name}} {{.CPUPerc}} {{.MemUsage}}"])
-        .args(names)
         .output()
         .await;
     match out {

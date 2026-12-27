@@ -62,8 +62,7 @@ pub async fn metrics_loop(state: AppState) {
     while tick(&state, SAMPLE_EVERY).await {
         let live: Vec<_> = state.procs.iter().map(|e| (e.key().clone(), e.value().clone())).collect();
         let pids: Vec<u32> = live.iter().map(|(_, e)| e.pid.load(Ordering::Relaxed)).filter(|p| *p > 0).collect();
-        let containers: Vec<String> =
-            live.iter().filter(|(_, e)| e.is_serving()).filter_map(|(_, e)| e.container.clone()).collect();
+        let containers = live.iter().any(|(_, e)| e.container.is_some());
 
         // Reading /proc blocks, so do it on a blocking thread, alongside the docker call.
         let trees = async {
@@ -85,7 +84,7 @@ pub async fn metrics_loop(state: AppState) {
             }
         };
         let stats = async {
-            if containers.is_empty() { Vec::new() } else { docker::stats(&containers).await }
+            if containers { docker::stats().await } else { Vec::new() }
         };
         let (trees, stats) = tokio::join!(trees, stats);
 
