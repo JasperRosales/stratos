@@ -72,7 +72,7 @@ pub async fn get_deployment(State(state): State<AppState>, Path(id): Path<String
     .await?;
 
     let latest_metrics: Option<MetricRow> =
-        sqlx::query_as::<_, MetricRow>("SELECT * FROM metrics WHERE deployment_id = ? ORDER BY id DESC LIMIT 1")
+        sqlx::query_as::<_, MetricRow>("SELECT * FROM metrics WHERE deployment_id = ? ORDER BY ts DESC LIMIT 1")
             .bind(&dep.id)
             .fetch_optional(&state.db)
             .await?;
@@ -245,7 +245,7 @@ pub async fn get_metrics(
     find_deployment(&state, &id).await?;
     let points = p.points.unwrap_or(60).clamp(1, 1000);
     let rows = sqlx::query_as::<_, MetricRow>(
-        "SELECT * FROM metrics WHERE deployment_id = ? ORDER BY id DESC LIMIT ?",
+        "SELECT * FROM metrics WHERE deployment_id = ? ORDER BY ts DESC LIMIT ?",
     )
     .bind(&id)
     .bind(points)

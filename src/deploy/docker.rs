@@ -92,8 +92,7 @@ pub fn dockerfile_for(dir: &Path) -> Result<Option<String>> {
     }
 
     if dir.join("requirements.txt").is_file() {
-        let entry = detect::python_entry(dir)
-            .context("python project: no app.py/main.py/server.py/run.py entrypoint found")?;
+        let entry = detect::python_entry(dir)?;
         let df = format!(
             "FROM python:3.12-slim\n\
              WORKDIR /app\n\
@@ -106,8 +105,7 @@ pub fn dockerfile_for(dir: &Path) -> Result<Option<String>> {
     }
 
     if dir.join("pyproject.toml").is_file() {
-        let entry = detect::python_entry(dir)
-            .context("python project: no app.py/main.py/server.py/run.py entrypoint found")?;
+        let entry = detect::python_entry(dir)?;
         let df = format!(
             "FROM python:3.12-slim\n\
              WORKDIR /app\n\
@@ -120,34 +118,26 @@ pub fn dockerfile_for(dir: &Path) -> Result<Option<String>> {
     }
 
     if dir.join("index.html").is_file() {
-        let df = "FROM nginx:alpine\nCOPY . /usr/share/nginx/html\n".to_string();
-        return Ok(Some(df));
+        // The image fills in ${PORT} when it starts.
+        let df = "FROM nginx:alpine\n\
+                  COPY . /usr/share/nginx/html\n\
+                  RUN mkdir -p /etc/nginx/templates && \
+                  echo 'server { listen ${PORT}; root /usr/share/nginx/html; }' > /etc/nginx/templates/default.conf.template\n";
+        return Ok(Some(df.to_string()));
     }
 
     bail!("docker driver: could not detect project type and no Dockerfile exists")
 }
 
-/// Which container port the app listens on, and whether to inject PORT.
-/// Generated nginx (static) images listen on 80; everything else gets PORT.
-fn container_port(dep: &Deployment, host_port: u16) -> (u16, bool) {
-    let dir = Path::new(&dep.source_dir);
-    let app_port_style = dir.join("Dockerfile").is_file()
-        || dir.join("package.json").is_file()
-        || dir.join("Cargo.toml").is_file()
-        || dir.join("requirements.txt").is_file()
-        || dir.join("pyproject.toml").is_file();
-    if app_port_style {
-        // The container listens on the same port number as the host mapping,
-        // so the TCP health checker works unchanged.
-        (host_port, true)
-    } else {
-        (80, false)
-    }
-}
-
-/// Build the image for a new release, streaming every output line into the deployment logs.
-pub async fn build(state: &AppState, dep: &Deployment, timeout: Duration, cancel: &CancellationToken) -> Result<Ran> {
-    let dir = Path::new(&dep.source_dir);
+/// Build the image for a new release from the source in `dir`, streaming every
+/// output line into the deployment logs.
+pub async fn build(
+    state: &AppState,
+    dep: &Deployment,
+    dir: &Path,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<Ran> {
     let dockerfile = dockerfile_for(dir)?;
     let tag = image_tag(&dep.id);
     let origin = if dockerfile.is_some() { "generated Dockerfile" } else { "Dockerfile from source" };
@@ -190,13 +180,12 @@ impl Drop for Scratch {
 }
 
 /// `docker run -d` with host-port mapping, env vars and no daemon restart
-/// policy (the Stratos supervisor owns restarts). Returns the container id.
+/// policy (the Stratos supervisor owns restarts). The app listens on the same port
+/// number inside the container as outside. Returns the container id.
 async fn run_container(
     dep: &Deployment,
     tag: &str,
-    host_port: u16,
-    cport: u16,
-    inject_port: bool,
+    port: u16,
     vars: &[(String, String)],
 ) -> Result<String> {
     let mut cmd = Command::new("docker");
@@ -208,7 +197,7 @@ async fn run_container(
         "--restart",
         "no",
         "-p",
-        &format!("127.0.0.1:{host_port}:{cport}"),
+        &format!("127.0.0.1:{port}:{port}"),
         "-e",
         &format!("STRATOS_DEPLOYMENT_ID={}", dep.id),
     ]);
@@ -216,9 +205,7 @@ async fn run_container(
         cmd.args(["-e", &format!("{k}={v}")]);
     }
     // Last, so that a user's variable can't point the app at the wrong port.
-    if inject_port {
-        cmd.args(["-e", &format!("PORT={cport}")]);
-    }
+    cmd.args(["-e", &format!("PORT={port}")]);
     cmd.arg(tag);
 
     let out = cmd.output().await?;
@@ -242,8 +229,7 @@ impl Container {
         let name = container_name(&dep.id);
         remove_container(&name).await; // left over from a previous attempt
 
-        let (cport, inject_port) = container_port(dep, port);
-        let id = run_container(dep, &image_tag(release_id(dep)), port, cport, inject_port, &vars).await?;
+        let id = run_container(dep, &image_tag(release_id(dep)), port, &vars).await?;
 
         let mut follow = Command::new("docker");
         follow.args(["logs", "--follow", "--tail", "all", &id]).stdin(Stdio::null());

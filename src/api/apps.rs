@@ -68,9 +68,14 @@ pub async fn delete_app(State(state): State<AppState>, Path(id): Path<String>) -
         .fetch_all(&state.db)
         .await?;
     futures::future::join_all(deployments.iter().map(|(id, _)| runner::stop(&state, id))).await;
+    let envs: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM environments WHERE app_id = ?").bind(&app.id).fetch_all(&state.db).await?;
     sqlx::query("DELETE FROM apps WHERE id = ?").bind(&app.id).execute(&state.db).await?;
     for (id, driver) in &deployments {
         release::discard(&state, id, driver).await;
+    }
+    for env_id in &envs {
+        let _ = tokio::fs::remove_dir_all(release::cargo_cache(&state, env_id)).await;
     }
     Ok(StatusCode::NO_CONTENT)
 }

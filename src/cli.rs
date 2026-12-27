@@ -1,17 +1,16 @@
 //! Command-line client.
 
-use crate::client::{Client, DeployOptions};
+use crate::client::Client;
 use crate::config::ServeArgs;
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use serde_json::{json, Value};
-use std::path::Path;
 
 #[derive(Parser)]
 #[command(
     name = "stratos",
     version,
-    about = "Mini cloud platform: deploy apps from source, manage environments, stream logs, monitor services."
+    about = "Mini cloud platform: deploy apps from git links, manage environments, stream logs, monitor services."
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -29,13 +28,20 @@ pub struct Server {
 pub enum Command {
     /// Run the Stratos server: API, dashboard and gateway
     Serve(ServeArgs),
-    /// Deploy an app from a source directory (auto-detects Node/Rust/Python/static).
-    /// Add --docker to build a Docker image and run the app as a container.
+    /// Deploy an app from a git link (auto-detects Node/Rust/Python/static).
+    /// Run it again to deploy the newest commit.
     Deploy {
-        /// Path to the app's source directory
-        source: String,
+        /// Link to a git repository, e.g. https://github.com/you/app, or to a folder in one
+        repo: String,
+        /// Name of the app; taken from the link if left out
         #[arg(long)]
-        app: String,
+        app: Option<String>,
+        /// Branch, tag or commit; the default branch if left out
+        #[arg(long)]
+        branch: Option<String>,
+        /// Folder of the app, if it isn't at the top of the repository
+        #[arg(long)]
+        subdir: Option<String>,
         #[arg(long, default_value = "prod")]
         env: String,
         #[arg(long)]
@@ -45,9 +51,6 @@ pub enum Command {
         /// Build a Docker image and run the app as a container
         #[arg(long)]
         docker: bool,
-        /// Build and run in the source directory itself instead of a snapshot of it
-        #[arg(long)]
-        in_place: bool,
         #[command(flatten)]
         server: Server,
     },
@@ -112,15 +115,20 @@ pub enum Command {
 pub async fn run(cmd: Command) -> Result<()> {
     match cmd {
         Command::Serve(_) => unreachable!("handled in main"),
-        Command::Deploy { source, app, env, build_command, start_command, docker, in_place, server } => {
-            // The server resolves the path, and its working directory isn't ours.
-            let source = match std::fs::canonicalize(&source) {
-                Ok(path) => path.to_string_lossy().into_owned(),
-                Err(_) if Path::new(&source).is_absolute() => source, // may exist on a remote server
-                Err(e) => bail!("cannot access {source}: {e}"),
-            };
-            let options = DeployOptions { source, app, env, build_command, start_command, docker, in_place };
-            Client::new(&server.host)?.deploy_and_wait(options).await
+        Command::Deploy { repo, app, branch, subdir, env, build_command, start_command, docker, server } => {
+            let request = json!({
+                "repo": repo,
+                "branch": branch,
+                "subdir": subdir,
+                "app": app,
+                "env": env,
+                "build_command": build_command,
+                "start_command": start_command,
+                "driver": docker.then_some("docker"),
+            });
+            let c = Client::new(&server.host)?;
+            let v = c.post("/api/deployments", request).await?;
+            c.wait_until_live(text(&v["deployment"]["id"])).await
         }
         Command::Status { target: Some(target), server } => {
             let c = Client::new(&server.host)?;
@@ -159,7 +167,7 @@ pub async fn run(cmd: Command) -> Result<()> {
             let c = Client::new(&server.host)?;
             let service = find_service(&c, &app, &env).await?;
             let v = c.post_empty(&format!("/api/environments/{}/rollback", text(&service["env_id"]))).await?;
-            c.wait_until_live(text(&v["id"]), &app, &env).await
+            c.wait_until_live(text(&v["id"])).await
         }
         Command::Apps { create: Some(name), server } => {
             let v = Client::new(&server.host)?.post("/api/apps", json!({ "name": name })).await?;
@@ -228,7 +236,7 @@ async fn resolve(c: &Client, target: &str) -> Result<String> {
 async fn print_overview(c: &Client) -> Result<()> {
     let services = list(c.get("/api/overview").await?["services"].take());
     if services.is_empty() {
-        println!("nothing deployed yet: try `stratos deploy <dir> --app <name>`");
+        println!("nothing deployed yet: try `stratos deploy https://github.com/you/app`");
         return Ok(());
     }
     let mut table = vec![["SERVICE", "STATUS", "DEPLOYMENT", "CPU", "MEMORY", "RESTARTS", "URL"].map(String::from)];

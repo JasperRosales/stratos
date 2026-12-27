@@ -29,13 +29,16 @@ pub struct ServeArgs {
     /// Built releases to keep per environment for rollback
     #[arg(long, env = "STRATOS_KEEP_RELEASES", default_value_t = 5, value_parser = clap::value_parser!(u16).range(1..))]
     pub keep_releases: u16,
+    /// Builds to run at the same time; more have to wait [default: half the CPU cores]
+    #[arg(long, env = "STRATOS_MAX_BUILDS", value_parser = clap::value_parser!(u16).range(1..))]
+    pub max_builds: Option<u16>,
     /// Delay before the first automatic restart; doubles on each further attempt
     #[arg(long, env = "STRATOS_RESTART_BACKOFF_MS", default_value_t = 2000)]
     pub restart_backoff_ms: u64,
     /// Don't bring back the deployments that were running when the server last stopped
     #[arg(long, env = "STRATOS_NO_RESUME", value_parser = FalseyValueParser::new())]
     pub no_resume: bool,
-    /// Public showcase: deploy ./examples on first boot and let visitors read (not change) everything without a key
+    /// Public showcase: deploy the example apps on first boot and let visitors read (not change) everything without a key
     #[arg(long, env = "STRATOS_DEMO", value_parser = FalseyValueParser::new())]
     pub demo: bool,
 }
@@ -57,6 +60,7 @@ pub struct Config {
     /// Suffix for host-based routing, lowercase, no leading dot
     pub domain: String,
     pub keep_releases: usize,
+    pub max_builds: usize,
     pub restart_backoff: Duration,
     pub resume: bool,
     pub demo: bool,
@@ -82,6 +86,10 @@ impl Config {
             default_driver: args.driver,
             domain: args.domain.trim_matches('.').to_ascii_lowercase(),
             keep_releases: args.keep_releases as usize,
+            max_builds: args.max_builds.map_or_else(
+                || std::thread::available_parallelism().map_or(1, |cores| (cores.get() / 2).max(1)),
+                usize::from,
+            ),
             restart_backoff: Duration::from_millis(args.restart_backoff_ms),
             resume: !args.no_resume,
             demo: args.demo,

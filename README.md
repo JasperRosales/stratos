@@ -1,11 +1,13 @@
 # Stratos — Mini Cloud Platform
 
-A compact, self-contained PaaS in one **Rust + Tokio** binary: point it at a source directory
-and it builds the app, runs it, gives it a stable address, replaces it without downtime, and
-shows you what it is doing.
+A compact, self-contained PaaS in one **Rust + Tokio** binary: give it a git link and it
+fetches the app, builds it, runs it, gives it a stable address, replaces it without downtime,
+and shows you what it is doing.
 
 ![The Stratos dashboard: live CPU, memory, traffic and latency of a service, its log and its deployment history](docs/dashboard.png)
 
+- **Deploy from a link.** Paste a repository's address, or the address of a folder in it. Every
+  deploy records the commit it came from.
 - **Zero-downtime deploys.** The new version takes traffic only once it accepts connections;
   the old one finishes its requests, then stops. A deploy that fails changes nothing.
 - **Instant rollback.** Every deploy is an immutable release. Going back switches to one that
@@ -21,7 +23,7 @@ shows you what it is doing.
  ┌────────────┐  deploy   ┌───────────────────────────────────────────────────┐
  │ stratos CLI│ ────────► │  Stratos server (axum + tokio)                    │
  │ dashboard  │           │                                                   │
- └────────────┘           │  snapshot → build → start → ready? ─┐             │
+ └────────────┘           │  git fetch → build → start → ready? ┐             │
                           │                                     ▼ switch      │
  ┌────────────┐  request  │  gateway ──► app.localhost ──► current deployment │
  │  visitors  │ ────────► │                            └─► previous (draining)│
@@ -37,7 +39,7 @@ shows you what it is doing.
 
 - Open to everyone: [`GET /api`](https://stratos-wydv.onrender.com/api) (endpoint index) and [`GET /api/health`](https://stratos-wydv.onrender.com/api/health).
 - Everything else needs the `X-API-Key` header, because the API runs build and start commands.
-  Set `STRATOS_DEMO=1` to deploy the bundled examples on first boot and let visitors browse the
+  Set `STRATOS_DEMO=1` to deploy the example apps on first boot and let visitors browse the
   dashboard read-only (environment variables stay hidden).
 - Free instances sleep when idle, so the first request can take about a minute. The SQLite
   database lives on the instance's disk and resets on every redeploy.
@@ -46,7 +48,8 @@ shows you what it is doing.
 
 To host your own: build with `cargo build --release`, start with
 `./target/release/stratos serve --bind 0.0.0.0 --port $PORT`, point the health check at
-`/api/health`, and set `STRATOS_API_KEY`.
+`/api/health`, and set `STRATOS_API_KEY`. The server needs `git`, and whatever your apps are
+built with (Node, Python, Rust or Docker).
 
 ## Quick start
 
@@ -55,8 +58,8 @@ To host your own: build with `cargo build --release`, start with
 stratos serve
 # → dashboard, API and apps on http://127.0.0.1:7100
 
-# 2. Deploy the example Node service (auto-detects package.json)
-stratos deploy examples/demo-node --app demo
+# 2. Deploy an app: here, one of the examples in this repository
+stratos deploy https://github.com/JasperRosales/stratos/tree/main/examples/demo-node --app demo
 # status     queued → building → starting → running
 # url        http://demo.localhost:7100/
 
@@ -66,21 +69,41 @@ curl http://demo.localhost:7100/health
 stratos status
 stratos logs demo -f
 
-# 4. Change something and deploy again; visitors don't notice. Regret it?
-stratos deploy examples/demo-node --app demo
+# 4. Push a change and deploy again; visitors don't notice. Regret it?
+stratos deploy https://github.com/JasperRosales/stratos/tree/main/examples/demo-node --app demo
 stratos rollback demo
 ```
+
+Or do it all in the dashboard: **Deploy**, paste the link, done. **Redeploy** fetches the newest commit.
 
 Commands take an app (`demo`), an app and environment (`demo/staging`), or a deployment id
 (its first characters are enough).
 
+### Adding an app
+
+There is nothing to set up first; the first deploy creates the app.
+
+```bash
+stratos deploy https://github.com/you/shop                         # app "shop", newest commit
+stratos deploy https://github.com/you/shop --branch v1.2           # a branch, tag or full commit id
+stratos deploy https://github.com/you/shop --subdir apps/web       # an app inside a bigger repository
+stratos deploy https://github.com/you/shop/tree/main/apps/web      # the same, as copied from the browser
+```
+
+- **The app must listen on the port in `PORT`** (e.g. `process.env.PORT` in Node), within 30 seconds.
+- Links have to be `https://`. Any git host works; folder links are understood for GitHub and GitLab.
+- **Private repositories** work if git on the server can already fetch them, for example through a
+  [credential helper](https://git-scm.com/docs/gitcredentials). Links with a token in them are
+  refused, because the link is shown on the dashboard and in the log.
+- Submodules are fetched too.
+
 ### Deploying to multiple environments
 
 ```bash
-stratos deploy examples/demo-node --app demo --env staging   # http://demo--staging.localhost:7100
-stratos deploy examples/demo-node --app demo --env prod      # http://demo.localhost:7100
+stratos deploy https://github.com/you/shop --env staging --branch dev   # http://shop--staging.localhost:7100
+stratos deploy https://github.com/you/shop                              # http://shop.localhost:7100
 # env vars apply per environment and are injected into the process:
-stratos set-var demo prod APP_NAME=demo-prod
+stratos set-var shop prod API_URL=https://api.example.com
 ```
 
 ### Where apps are served
@@ -99,16 +122,14 @@ stratos set-var demo prod APP_NAME=demo-prod
 
 ### Releases
 
-A deploy copies the source to `data/releases/<id>/`, then builds and runs it there. That is what
-lets the current version keep running while the next one is built, and what a rollback returns to.
+A deploy checks the source out into `data/releases/<id>/`, then builds and runs it there. That is
+what lets the current version keep running while the next one is built, and what a rollback returns to.
 
-- What the detected build recreates (`node_modules`, `.venv`, `target`) and `.git` are left out of
-  the copy. With your own `--build-command`, everything is copied.
-- Rust is compiled in the source directory, keeping cargo's cache, and the binaries are copied.
-- The newest 5 releases of each environment are kept (`--keep-releases`).
+- The newest 5 releases of each environment are kept (`--keep-releases`). Starting a deployment
+  whose release is gone builds the same commit again.
+- Rust projects keep their compiled dependencies in `data/cache/`, so only the first build is slow.
+- `.git` is there during the build and removed afterwards.
 - Files an app writes to its working directory stay with that release. Keep lasting data elsewhere.
-- `--in-place` builds and runs in the source directory itself, for projects that need files
-  outside it. Those deployments can't be rolled back to.
 
 ### Supported project types (auto-detected)
 
@@ -116,7 +137,7 @@ lets the current version keep running while the next one is built, and what a ro
 |---------------------------------|-----------------------------------------|----------------------------------|
 | `package.json`                  | `npm ci/install` (if there are dependencies) + `npm run build` (if any) | `npm start` or `node <main>` |
 | `Cargo.toml`                    | `cargo build --release`                 | `target/release/<bin>`           |
-| `requirements.txt`/`pyproject.toml` | `python3 -m venv .venv` + pip install | `.venv/bin/python <entry>`     |
+| `requirements.txt`/`pyproject.toml` | a virtual environment + `uv pip install` if the server has [uv](https://docs.astral.sh/uv/) (about 5× faster), else `pip install` | `.venv/bin/python <entry>`: `app.py`, `main.py`, `server.py`, `run.py` or the only script |
 | `index.html` only               | —                                       | `python3 -m http.server {PORT}`  |
 
 Explicit overrides: `--build-command "make build" --start-command "./run.sh"`.
@@ -129,15 +150,15 @@ Add `--docker` (or `"driver": "docker"` in the API body) to build a Docker image
 run the app as a container instead of a local process:
 
 ```bash
-stratos deploy examples/demo-node --app demo --env prod --docker
+stratos deploy https://github.com/you/shop --docker
 # → generates a Dockerfile, runs `docker build` (streamed into deployment logs),
 #   then `docker run` mapped to the allocated host port
 ```
 
-- **Dockerfile generation**: if the source has no `Dockerfile`, one is generated from
+- **Dockerfile generation**: if the repository has no `Dockerfile`, one is generated from
   the detected stack — Node (`node:22-alpine`), Rust multi-stage
   (`rust:1-alpine` → `alpine`), Python (`python:3.12-slim`), static (`nginx:alpine`).
-  An existing `Dockerfile` in the source is used as-is.
+  An existing `Dockerfile` is used as-is.
 - **Same lifecycle everywhere**: containers get the same gateway address, zero-downtime
   replacement, rollback, health checks and auto-restart as processes.
 - **Logs**: `docker logs -f` is piped into the same log pipeline (SSE, polling, CLI).
@@ -162,6 +183,8 @@ queued → building → starting → running ⇄ unhealthy
 
 - **Taking over**: when a deployment first accepts connections, the environment's traffic
   switches to it. The one it replaces gets up to 10 s to finish the requests it already has.
+- **Building**: half as many builds as there are CPU cores run at once (`--max-builds`); the rest
+  wait. They run at low priority, so that apps stay responsive meanwhile.
 - **Superseding**: a newer deploy cancels any older one that hasn't started serving yet.
 - **Stopping**: SIGTERM to the whole process group, SIGKILL after 5 s.
 - **Restarting**: up to 3 times in a row; staying up for a minute starts the count afresh.
@@ -197,8 +220,8 @@ DELETE /api/environments/{id}/vars/{key}
 POST   /api/environments/{id}/rollback   → 202, back to the previous release
 GET    /api/environments/{id}/metrics?seconds=900
 
-POST   /api/deployments                  {app, env, source_dir, build_command?, start_command?,
-                                          driver?, in_place?}
+POST   /api/deployments                  {repo, branch?, subdir?, app?, env?, build_command?,
+                                          start_command?, driver?}
                                          → 202, app/env auto-created
 GET    /api/deployments?app=&env=&status=
 GET    /api/deployments/{id}             detail + latest metrics + url
@@ -216,6 +239,15 @@ Set `STRATOS_API_KEY=...` on the server (or `--api-key`); every `/api` request m
 carry `X-API-Key: ...`, except `GET /api` (the endpoint index) and `GET /api/health`, which
 stay open for load balancers and health checks. The CLI sends the key from its own
 `STRATOS_API_KEY` environment variable (the older `MINICLOUD_API_KEY` still works).
+
+### Only deploy code you trust
+
+- **The API key is all-powerful**: whoever has it can run any command on the server.
+- **Local processes aren't isolated.** Apps and their builds run as the user Stratos runs as. They
+  can read that user's files, including the database with every app's variables (stored
+  unencrypted) and the other apps' releases.
+- **`--docker` isolates the running app**, though not its limits: nothing caps an app's memory or CPU.
+- Stratos speaks plain HTTP. On the internet, put it behind something that adds HTTPS, as Render does.
 
 ### Live logs via SSE
 
@@ -239,6 +271,7 @@ Reconnecting with `Last-Event-ID` resumes after that line, without gaps or repea
 | `STRATOS_BIND`     | `--bind`       | `127.0.0.1`          | address to listen on (`0.0.0.0` on Render or in a container) |
 | `STRATOS_DOMAIN`   | `--domain`     | `localhost`          | apps are served at `<app>.<domain>`       |
 | `STRATOS_KEEP_RELEASES` | `--keep-releases` | `5`          | releases kept per environment for rollback |
+| `STRATOS_MAX_BUILDS` | `--max-builds` | half the CPU cores | builds that may run at the same time     |
 | `STRATOS_RESTART_BACKOFF_MS` | `--restart-backoff-ms` | `2000` | delay before the first restart; doubles each time |
 | `STRATOS_NO_RESUME` | `--no-resume` | off                  | don't bring running apps back after a server restart |
 | `STRATOS_DEMO`     | `--demo`       | off                  | deploy the examples on first boot; read-only access without a key |
@@ -250,7 +283,8 @@ or `STRATOS_HOST`.
 
 ```
 stratos serve    see Configuration
-stratos deploy <dir> --app NAME [--env prod] [--build-command] [--start-command] [--docker] [--in-place]
+stratos deploy   <link> [--app NAME] [--env prod] [--branch] [--subdir] [--build-command]
+                 [--start-command] [--docker]
 stratos status   [target]
 stratos logs     <target> [-f] [--tail N]
 stratos stop     <target>
@@ -263,10 +297,17 @@ stratos set-var  <app> <env> KEY=VALUE
 A target is `<app>`, `<app>/<env>`, or a deployment id or its first characters. All but `serve`
 take `--host`.
 
+## Upgrading from 0.2
+
+Deploying from a folder is gone, along with `--in-place`, and `source_dir` in the API is now `repo`.
+Apps that were deployed from a folder keep running from the release they have, except those
+deployed with `--in-place` and static sites in Docker. To change or fix one, deploy it again from a
+git link under the same name.
+
 ## Development
 
 ```bash
-cargo test    # unit tests, plus end-to-end tests that deploy real apps (needs python3)
+cargo test    # unit tests, plus end-to-end tests that deploy real apps (needs git and python3)
 ```
 
 The dashboard is plain HTML, CSS and JavaScript in `src/ui/`, compiled into the binary: rebuild to

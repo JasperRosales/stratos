@@ -1,5 +1,7 @@
 //! End-to-end tests: each one runs the real binary against a throwaway data
-//! directory and deploys real processes. They need `python3` on the PATH.
+//! directory and deploys real processes. They need `git` and `python3` on the PATH.
+//!
+//! No network: git is told to look for `https://github.com/<repo>` in a local folder.
 
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -36,7 +38,15 @@ impl Platform {
         // Separate ranges, below the ephemeral ports, so that parallel tests can't collide.
         let base = 20_000 + NEXT.fetch_add(1, Ordering::Relaxed) * 100;
         let dir = std::env::temp_dir().join(format!("stratos-test-{}-{base}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("github")).unwrap();
+        if args.contains(&"--demo") {
+            // It deploys this repository's examples as soon as it is up.
+            let repo = dir.join("github/JasperRosales/stratos");
+            std::fs::create_dir_all(&repo).unwrap();
+            let examples = concat!(env!("CARGO_MANIFEST_DIR"), "/examples");
+            assert!(Command::new("cp").arg("-r").arg(examples).arg(&repo).status().unwrap().success());
+            commit(&repo, "examples");
+        }
         let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         let http = reqwest::Client::new();
         let mut p = Self { child: spawn(base, &dir, &args), port: base, app_ports: base + 1, dir, args, http };
@@ -68,17 +78,26 @@ impl Platform {
         format!("http://127.0.0.1:{}{path}", self.port)
     }
 
-    /// A source directory containing `files`.
-    fn source(&self, name: &str, files: &[(&str, &str)]) -> PathBuf {
-        let dir = self.dir.join("src").join(name);
-        std::fs::create_dir_all(&dir).unwrap();
+    /// Commit `files` to the repository `test/<name>`; returns its link.
+    fn source(&self, name: &str, files: &[(&str, &str)]) -> String {
+        let dir = self.repo(name);
         for (file, content) in files {
-            std::fs::write(dir.join(file), content).unwrap();
+            let file = dir.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, content).unwrap();
         }
+        commit(&dir, files.last().map_or("empty", |(_, content)| content.lines().next().unwrap_or("")));
+        format!("https://github.com/test/{name}")
+    }
+
+    /// Where `test/<name>` really is.
+    fn repo(&self, name: &str) -> PathBuf {
+        let dir = self.dir.join("github/test").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
         dir
     }
 
-    fn web_app(&self, version: &str) -> PathBuf {
+    fn web_app(&self, version: &str) -> String {
         self.source("web", &[("app.py", WEB_APP), ("version", version)])
     }
 
@@ -97,8 +116,8 @@ impl Platform {
         body
     }
 
-    async fn deploy(&self, app: &str, source: &Path, more: Value) -> String {
-        let mut body = json!({ "app": app, "source_dir": source, "start_command": "exec python3 -u app.py" });
+    async fn deploy(&self, app: &str, repo: &str, more: Value) -> String {
+        let mut body = json!({ "app": app, "repo": repo, "start_command": "exec python3 -u app.py" });
         body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
         let (status, body) = self.call("POST", "/api/deployments", Some(body)).await;
         assert_eq!(status, 202, "{body}");
@@ -114,8 +133,8 @@ impl Platform {
         .await
     }
 
-    async fn deploy_live(&self, app: &str, source: &Path, more: Value) -> Value {
-        let id = self.deploy(app, source, more).await;
+    async fn deploy_live(&self, app: &str, repo: &str, more: Value) -> Value {
+        let id = self.deploy(app, repo, more).await;
         let dep = self.wait(&id, &["running", "failed", "crashed", "stopped"]).await;
         assert_eq!(dep["status"], "running", "{:#?}", self.logs(&id).await);
         dep
@@ -143,6 +162,27 @@ impl Drop for Platform {
     }
 }
 
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(["-c", "user.name=test", "-c", "user.email=test@localhost", "-c", "commit.gpgsign=false"])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+/// Commit everything in `dir`; returns the commit's id.
+fn commit(dir: &Path, message: &str) -> String {
+    if !dir.join(".git").exists() {
+        git(dir, &["init", "-q", "-b", "main"]);
+    }
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-q", "--allow-empty", "--allow-empty-message", "-m", message]);
+    git(dir, &["rev-parse", "HEAD"])
+}
+
 fn spawn(port: u16, dir: &Path, args: &[String]) -> Child {
     Command::new(env!("CARGO_BIN_EXE_stratos"))
         .args(["serve", "--port", &port.to_string(), "--port-base", &(port + 1).to_string()])
@@ -151,6 +191,10 @@ fn spawn(port: u16, dir: &Path, args: &[String]) -> Child {
         .args(args)
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .env("RUST_LOG", "error")
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", format!("url.file://{}/github/.insteadOf", dir.display()))
+        .env("GIT_CONFIG_VALUE_0", "https://github.com/")
+        .env("GIT_ALLOW_PROTOCOL", "file")
         .stdin(Stdio::null())
         .spawn()
         .unwrap()
@@ -222,6 +266,78 @@ async fn redeploying_and_rolling_back_drops_no_requests() {
 }
 
 #[tokio::test]
+async fn deploys_what_the_link_points_to() {
+    let p = Platform::start(&[]).await;
+    let web = |version| [("apps/web/app.py", WEB_APP), ("apps/web/version", version)];
+    let repo = p.source("mono", &web("main"));
+    let dir = p.repo("mono");
+    git(&dir, &["checkout", "-q", "-b", "fix/login"]);
+    p.source("mono", &web("branch"));
+    git(&dir, &["checkout", "-q", "main"]);
+
+    // As copied from the browser, without an app name.
+    let link = format!("{repo}/tree/main/apps/web");
+    let dep = p.deploy_live("", &link, json!({})).await;
+    assert_eq!((&dep["app_name"], &dep["repo"], &dep["subdir"]), (&json!("web"), &json!(repo), &json!("apps/web")));
+    assert_eq!((&dep["commit_sha"], &dep["commit_message"]), (&json!(git(&dir, &["rev-parse", "HEAD"])), &json!("main")));
+    assert_eq!(p.visit("/run/web/prod/").await.unwrap(), "main");
+    let release = p.dir.join("data/releases").join(dep["id"].as_str().unwrap());
+    assert!(release.join("apps/web/app.py").is_file() && !release.join(".git").exists());
+
+    // Any branch, tag or commit; and each deploy gets the newest one.
+    let first = git(&dir, &["rev-parse", "HEAD"]);
+    git(&dir, &["tag", "-m", "annotated", "v1"]);
+    p.source("mono", &web("newer"));
+    for (at, expected) in [("", "newer"), ("fix/login", "branch"), ("v1", "main"), ("main", "newer"), (&first, "main")] {
+        p.deploy_live("web", &repo, json!({ "branch": at, "subdir": "apps/web" })).await;
+        assert_eq!(p.visit("/run/web/prod/").await.unwrap(), expected, "at '{at}'");
+    }
+
+    // A name taken from the link must not replace somebody else's app.
+    let other = p.source("web", &[("index.html", "")]);
+    let (status, body) = p.call("POST", "/api/deployments", Some(json!({ "repo": other }))).await;
+    assert!(status == 400 && body["error"].as_str().unwrap().contains("there already is an app 'web'"), "{body}");
+    for bad in ["/etc", "./web", "file:///etc", "https://token@github.com/test/web", "git@github.com:test/web.git"] {
+        assert_eq!(p.call("POST", "/api/deployments", Some(json!({ "app": "x", "repo": bad }))).await.0, 400, "{bad}");
+    }
+
+    // What can only be found out by fetching ends up in the log.
+    let gone = repo.replace("mono", "gone");
+    for (repo, more, reason) in [
+        (&gone, json!({}), "could not fetch"),
+        (&repo, json!({ "branch": "nope" }), "could not fetch"),
+        (&repo, json!({ "subdir": "nope" }), "has no folder 'nope'"),
+        (&repo, json!({ "start_command": "" }), "could not tell what kind of project"),
+    ] {
+        let id = p.deploy("web", repo, more).await;
+        p.wait(&id, &["failed"]).await;
+        let logs = p.logs(&id).await;
+        assert!(logs.iter().any(|l| l.contains(reason)), "{logs:#?}");
+        assert_eq!(p.visit("/run/web/prod/").await.unwrap(), "main");
+    }
+}
+
+#[tokio::test]
+async fn a_pruned_release_is_rebuilt_from_its_own_commit() {
+    let p = Platform::start(&["--keep-releases", "1"]).await;
+    let repo = p.web_app("one");
+    let first = p.deploy_live("web", &repo, json!({})).await;
+    for version in ["two", "three"] {
+        p.web_app(version);
+        p.deploy_live("web", &repo, json!({})).await;
+    }
+    let id = first["id"].as_str().unwrap();
+    let release = p.dir.join("data/releases").join(id);
+    until("the first release is pruned", || async { (!release.exists()).then_some(()) }).await;
+
+    let (status, dep) = p.call("POST", &format!("/api/deployments/{id}/start"), None).await;
+    assert_eq!(status, 200, "{dep}");
+    let again = p.wait(dep["id"].as_str().unwrap(), &["running"]).await;
+    assert_eq!(p.visit("/run/web/prod/").await.unwrap(), "one");
+    assert_eq!(again["commit_sha"], first["commit_sha"]);
+}
+
+#[tokio::test]
 async fn a_replaced_deployment_finishes_its_requests() {
     let p = Arc::new(Platform::start(&[]).await);
     let source = p.web_app("old");
@@ -252,7 +368,7 @@ async fn a_failed_deploy_leaves_the_old_one_serving() {
         assert_eq!(p.visit("/run/web/prod/").await.unwrap(), "good");
     }
     let releases = std::fs::read_dir(p.dir.join("data/releases")).unwrap().count();
-    assert_eq!(releases, 2, "the failed build's snapshot should be gone");
+    assert_eq!(releases, 2, "the failed build's checkout should be gone");
 }
 
 #[tokio::test]
@@ -299,7 +415,7 @@ async fn running_apps_survive_a_platform_restart() {
     let kept = p.deploy_live("kept", &source, json!({})).await;
     let stopped = p.deploy_live("stopped", &source, json!({})).await;
     p.call("POST", &format!("/api/deployments/{}/stop", stopped["id"].as_str().unwrap()), None).await;
-    std::fs::remove_dir_all(&source).unwrap(); // the release doesn't need it
+    std::fs::remove_dir_all(p.repo("web")).unwrap(); // the release doesn't need it
 
     p.terminate().await;
     assert!(!port_open(kept["port"].as_u64().unwrap() as u16), "the app outlived the platform");
@@ -329,6 +445,27 @@ async fn concurrent_deploys_get_their_own_ports() {
         (count("running") == 1 && count("stopped") == ids.len() - 1).then_some(())
     })
     .await;
+}
+
+#[tokio::test]
+async fn builds_take_turns_and_let_the_apps_go_first() {
+    let p = Platform::start(&["--max-builds", "1"]).await;
+    let source = p.web_app("x");
+    let busy = p.dir.join("busy"); // mkdir fails if another build is in there
+    let build = format!("mkdir {0} && sleep 0.3 && rmdir {0} && nice > build-nice", busy.display());
+    let more = json!({ "build_command": build, "start_command": "nice > app-nice; exec python3 app.py" });
+    let ids = futures::future::join_all((0..3).map(|i| p.deploy(["a", "b", "c"][i], &source, more.clone()))).await;
+    // One that is cancelled while it waits must not hold up the others.
+    let cancelled = p.deploy("d", &source, more.clone()).await;
+    p.call("POST", &format!("/api/deployments/{cancelled}/stop"), None).await;
+    p.wait(&cancelled, &["stopped"]).await;
+    for id in &ids {
+        let dep = p.wait(id, &["running", "failed"]).await;
+        assert_eq!(dep["status"], "running", "{:#?}", p.logs(id).await);
+        let read = |file| std::fs::read_to_string(p.dir.join("data/releases").join(id).join(file)).unwrap();
+        let (build, app): (i32, i32) = (read("build-nice").trim().parse().unwrap(), read("app-nice").trim().parse().unwrap());
+        assert_eq!(build, (app + 10).min(19));
+    }
 }
 
 #[tokio::test]

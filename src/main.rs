@@ -17,6 +17,13 @@ use clap::Parser;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Apps run as the same user, which would let them read the API key from /proc/<pid>/environ.
+    #[cfg(target_os = "linux")]
+    // SAFETY: only sets a flag on this process; children start with the default again.
+    unsafe {
+        libc::prctl(libc::PR_SET_DUMPABLE, 0);
+    }
+
     match cli::Cli::parse().command {
         cli::Command::Serve(args) => {
             tracing_subscriber::fmt()

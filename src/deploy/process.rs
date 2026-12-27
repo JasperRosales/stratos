@@ -25,6 +25,17 @@ pub fn shell(script: &str, dir: &Path) -> Command {
     cmd
 }
 
+/// Let everything else go first when the CPU is busy: builds must not slow down the apps.
+pub fn low_priority(cmd: &mut Command) {
+    // SAFETY: nice() is a plain system call, fine between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::nice(10);
+            Ok(())
+        });
+    }
+}
+
 /// A child leading its own process group, with its output captured into the
 /// deployment's log. The group is what lets us signal the whole tree (npm → node, venv…).
 pub struct Group {
@@ -124,7 +135,8 @@ pub fn launch(
 ) -> std::io::Result<Group> {
     // Substitute {PORT} placeholders and export PORT for every app.
     let script = dep.start_command.as_deref().unwrap_or_default().replace("{PORT}", &port.to_string());
-    let mut cmd = shell(&script, Path::new(dep.release_dir.as_deref().unwrap_or(&dep.source_dir)));
+    let dir = dep.release_dir.as_deref().ok_or(std::io::ErrorKind::NotFound)?;
+    let mut cmd = shell(&script, Path::new(dir));
     cmd.stdin(Stdio::null());
     cmd.envs(vars);
     // Last, so that a user's variable can't point the app at the wrong port.
