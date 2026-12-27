@@ -13,7 +13,7 @@ use crate::state::AppState;
 use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::{ConnectInfo, Path, Request, State};
 use axum::http::uri::{Authority, PathAndQuery, Scheme};
-use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, Version};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, Version};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Redirect, Response};
 use dashmap::DashMap;
@@ -73,6 +73,17 @@ impl Gateway {
         self.routes.iter().find(|r| r.env_id == env_id).map(|r| r.deployment_id.clone())
     }
 
+    /// Does the app on `port` react to a request? Any answer will do, even an error.
+    pub async fn answers(&self, port: u16, timeout: Duration) -> bool {
+        let req = Request::builder()
+            .method(Method::HEAD)
+            .uri(format!("http://127.0.0.1:{port}/"))
+            .header(header::USER_AGENT, "stratos-health-check")
+            .body(Body::empty())
+            .expect("a valid request");
+        tokio::time::timeout(timeout, self.client.request(req)).await.is_ok()
+    }
+
     /// Look up a route and count a request on it.
     fn enter(&self, key: &str) -> Option<InFlight> {
         loop {
@@ -96,6 +107,16 @@ pub struct Route {
     port: u16,
     in_flight: AtomicUsize,
     stats: Stats,
+    /// When it last gave a sign of life, by `clock`
+    answered_at: AtomicU64,
+    /// Since when it hasn't. Outdated once it answers again
+    doubted_at: AtomicU64,
+}
+
+/// Milliseconds since the first call.
+fn clock() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
 impl Route {
@@ -106,7 +127,30 @@ impl Route {
             port,
             in_flight: AtomicUsize::new(0),
             stats: Stats::new(),
+            answered_at: AtomicU64::new(clock()),
+            doubted_at: AtomicU64::new(0),
         })
+    }
+
+    pub fn answered(&self) {
+        self.answered_at.store(clock(), Ordering::Relaxed);
+    }
+
+    /// No answer came for something asked `ago`.
+    pub fn doubt(&self, ago: Duration) {
+        if self.silent_for().is_none() {
+            self.doubted_at.store(clock().saturating_sub(ago.as_millis() as u64), Ordering::Relaxed);
+        }
+    }
+
+    pub fn answered_within(&self, period: Duration) -> bool {
+        clock() - self.answered_at.load(Ordering::Relaxed).min(clock()) < period.as_millis() as u64
+    }
+
+    /// How long it has left everything unanswered; None if it is fine, as far as we know.
+    pub fn silent_for(&self) -> Option<Duration> {
+        let (answered, doubted) = (self.answered_at.load(Ordering::Relaxed), self.doubted_at.load(Ordering::Relaxed));
+        (doubted > answered).then(|| Duration::from_millis(clock().saturating_sub(doubted)))
     }
 
     /// Wait for requests in flight to finish. Returns how many were still open at the deadline.
@@ -285,7 +329,30 @@ async fn forward(state: &AppState, key: &str, mut req: Request, path: &str, pref
     }
     let client_side = upgrade.is_some().then(|| hyper::upgrade::on(&mut req));
 
-    let mut res = match state.gateway.client.request(req).await {
+    // The app's time starts when it has the request: a large upload may take longer than an answer.
+    let mut waiting_since = started;
+    let progress = (!req.body().is_end_stream()).then(|| Arc::new(AtomicU64::new(clock())));
+    if let Some(progress) = &progress {
+        let progress = progress.clone();
+        req = req.map(|body| Body::new(Upload { body, progress }));
+    }
+    let mut answer = std::pin::pin!(state.gateway.client.request(req));
+    let answer = loop {
+        if let Ok(answer) = tokio::time::timeout_at((waiting_since + state.cfg.response_timeout).into(), &mut answer).await {
+            break Some(answer);
+        }
+        let idle = progress.as_ref().map(|p| Duration::from_millis(clock().saturating_sub(p.load(Ordering::Relaxed))));
+        match idle.filter(|idle| *idle < state.cfg.response_timeout) {
+            Some(idle) => waiting_since = Instant::now() - idle,
+            None => break None,
+        }
+    };
+    let Some(answer) = answer else {
+        guard.0.stats.record(StatusCode::GATEWAY_TIMEOUT, started.elapsed());
+        guard.0.doubt(state.cfg.response_timeout);
+        return error(StatusCode::GATEWAY_TIMEOUT, "The app took too long to answer.");
+    };
+    let mut res = match answer {
         Ok(res) => res,
         Err(e) => {
             tracing::debug!(error = %e, deployment = %guard.0.deployment_id, "upstream request failed");
@@ -294,6 +361,7 @@ async fn forward(state: &AppState, key: &str, mut req: Request, path: &str, pref
         }
     };
     guard.0.stats.record(res.status(), started.elapsed());
+    guard.0.answered();
 
     // WebSocket and friends: answer 101, then pipe the two raw connections together.
     if let (StatusCode::SWITCHING_PROTOCOLS, Some(client_side)) = (res.status(), client_side) {
@@ -372,6 +440,31 @@ impl HttpBody for Tracked {
     }
 }
 
+/// Request body that notes when the app last accepted some of it.
+struct Upload {
+    body: Body,
+    progress: Arc<AtomicU64>,
+}
+
+impl HttpBody for Upload {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+        let frame = Pin::new(&mut self.body).poll_frame(cx);
+        if frame.is_ready() {
+            self.progress.store(clock(), Ordering::Relaxed);
+        }
+        frame
+    }
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,6 +496,24 @@ mod tests {
         gw.publish("a--b", "prod", Route::new("d2", "e2", 2));
         assert_eq!(gw.enter("a--b.").unwrap().0.deployment_id, "d1");
         assert_eq!(gw.enter("a--b/prod").unwrap().0.deployment_id, "d2");
+    }
+
+    #[test]
+    fn silence_ends_with_an_answer() {
+        clock();
+        std::thread::sleep(Duration::from_millis(20));
+        let route = Route::new("d1", "e1", 1);
+        assert!(route.answered_within(Duration::from_secs(1)) && route.silent_for().is_none());
+        route.doubt(Duration::from_millis(15)); // it has answered something else since
+        assert!(route.silent_for().is_none());
+        std::thread::sleep(Duration::from_millis(20));
+        route.doubt(Duration::from_millis(5));
+        assert!(route.silent_for().is_some_and(|silent| silent >= Duration::from_millis(5)));
+        std::thread::sleep(Duration::from_millis(10));
+        route.doubt(Duration::ZERO); // it is still the same silence
+        assert!(route.silent_for().is_some_and(|silent| silent >= Duration::from_millis(15)));
+        route.answered();
+        assert!(route.silent_for().is_none());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use crate::deploy::{release, runner, submit};
+use crate::deploy::{release, runner, sandbox, submit};
 use crate::error::{find_deployment, find_env, ApiError, ApiResult};
 use crate::gateway;
 use crate::logs;
@@ -372,5 +372,12 @@ pub async fn health(State(state): State<AppState>) -> Json<crate::models::Health
         auth_required: state.cfg.api_key.is_some(),
         demo: state.cfg.demo,
         domain: state.cfg.domain.clone(),
+        isolation: match &state.cfg.sandbox {
+            Some(_) if sandbox::loophole().is_none() => "full",
+            Some(_) => "partial",
+            None => "none",
+        }
+        .into(),
+        backup: state.backup.as_ref().map(|b| b.status()),
     })
 }

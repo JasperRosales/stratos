@@ -1,4 +1,4 @@
-use crate::deploy::{docker, runner};
+use crate::deploy::{docker, release, runner};
 use crate::events::Event;
 use crate::logs;
 use crate::models::{Deployment, MetricRow};
@@ -9,6 +9,9 @@ use std::time::Duration;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
 const HEALTH_EVERY: Duration = Duration::from_secs(10);
+/// An app without visitors is asked for an answer this often.
+const PROBE_EVERY: Duration = Duration::from_secs(60);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const SAMPLE_EVERY: Duration = Duration::from_secs(5);
 const PRUNE_EVERY: Duration = Duration::from_secs(120);
 /// Newest log lines kept per deployment, whatever their age.
@@ -22,9 +25,9 @@ async fn tick(state: &AppState, period: Duration) -> bool {
     }
 }
 
-/// TCP health checker: flips running↔unhealthy based on whether the app's
-/// port accepts connections. All deployments are checked at the same time, so
-/// a hanging one doesn't delay the rest.
+/// Flips running↔unhealthy based on whether the app reacts to requests, and
+/// restarts one that hasn't for too long: frozen apps still accept connections.
+/// All deployments are checked at the same time, so a hanging one doesn't delay the rest.
 pub async fn health_loop(state: AppState) {
     while tick(&state, HEALTH_EVERY).await {
         let live = sqlx::query_as::<_, Deployment>("SELECT * FROM deployments WHERE status IN ('running','unhealthy')")
@@ -36,8 +39,25 @@ pub async fn health_loop(state: AppState) {
 }
 
 async fn check(state: &AppState, dep: &Deployment) {
-    let Some(port) = dep.port else { return };
-    let healthy = runner::accepts_connections(port as u16, dep.driver == "docker").await;
+    let Some(port) = dep.port.map(|port| port as u16) else { return };
+    let Some(entry) = state.procs.get(&dep.id).map(|e| e.clone()) else { return };
+    let Some(route) = entry.route.get() else { return };
+    let limit = state.cfg.response_timeout;
+
+    // Answers to visitors are proof enough; most checks don't show up in the app's log.
+    let fine = route.silent_for().is_none() && route.answered_within(PROBE_EVERY);
+    let listening = runner::accepts_connections(port, dep.driver == "docker").await;
+    let healthy = listening && (fine || state.gateway.answers(port, PROBE_TIMEOUT.min(limit)).await);
+    if healthy && !fine {
+        route.answered();
+    } else if !healthy {
+        route.doubt(Duration::ZERO);
+        if route.silent_for().is_some_and(|silent| silent >= limit) && !entry.token.is_cancelled() {
+            route.answered(); // a clean slate for the next start
+            runner::restart(state, &dep.id, &entry, &format!("the app has not reacted for {limit:?}")).await;
+            return;
+        }
+    }
     let (from, to, message) = match (dep.status.as_str(), healthy) {
         ("unhealthy", true) => ("unhealthy", "running", "health check recovered; status running"),
         ("running", false) => ("running", "unhealthy", "health check failed; status unhealthy"),
@@ -96,6 +116,11 @@ pub async fn metrics_loop(state: AppState) {
                 None => trees.get(&entry.pid.load(Ordering::Relaxed)).copied(),
             };
             let Some((cpu_percent, mem_mb)) = usage else { continue };
+            let limit = state.cfg.app_memory;
+            if entry.container.is_none() && mem_mb as u64 > limit / (1024 * 1024) && !entry.token.is_cancelled() {
+                let (used, limit) = (release::megabytes((mem_mb * 1024.0 * 1024.0) as u64), release::megabytes(limit));
+                runner::restart(&state, &id, &entry, &format!("the app uses {used} of memory; the limit is {limit}")).await;
+            }
             let traffic = entry.route.get().map(|r| r.take_stats()).unwrap_or_default();
             rows.push(MetricRow {
                 id: 0,
@@ -163,11 +188,14 @@ fn tree_usage(sys: &mut System, roots: &[u32]) -> HashMap<u32, (f64, f64)> {
     usage
 }
 
-/// Drop metrics older than 24 h and logs older than 7 days or beyond the per-deployment cap.
+/// Make room if the disk is getting full, and drop metrics older than 24 h and logs older than 7 days or beyond the per-deployment cap.
 pub async fn prune_loop(state: AppState) {
     while tick(&state, PRUNE_EVERY).await {
         if let Err(e) = prune(&state).await {
             tracing::error!(error = %e, "failed to prune old data");
+        }
+        if let Some(done) = release::make_room(&state).await {
+            tracing::warn!("{done}");
         }
     }
 }

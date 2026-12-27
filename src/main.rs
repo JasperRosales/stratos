@@ -1,4 +1,5 @@
 mod api;
+mod backup;
 mod cli;
 mod client;
 mod config;

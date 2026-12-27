@@ -1,9 +1,9 @@
 //! `stratos serve`: start-up and orderly shutdown.
 
 use crate::config::{Config, ServeArgs};
-use crate::deploy::{runner, submit};
+use crate::deploy::{runner, sandbox};
 use crate::state::AppState;
-use crate::{api, db, monitor, state};
+use crate::{api, backup, db, monitor, state};
 use anyhow::Context;
 use axum::serve::ListenerExt;
 use std::future::IntoFuture;
@@ -25,6 +25,13 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
         tracing::warn!("listening on {addr} without an API key: anyone who can reach it can run commands here");
     }
 
+    if st.cfg.sandbox.is_none() {
+        let why = if sandbox::supported() { "--no-sandbox" } else { "this system has no Landlock" };
+        tracing::warn!("apps are not isolated ({why}): each can read the settings of all others; deploy only code you trust");
+    } else if let Some(why) = sandbox::loophole() {
+        tracing::warn!("a malicious app could get around its isolation: {why}");
+    }
+
     let resume = runner::reconcile_at_boot(&st).await;
     tokio::spawn(monitor::health_loop(st.clone()));
     tokio::spawn(monitor::metrics_loop(st.clone()));
@@ -44,9 +51,7 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     for dep in resume {
         relaunch(&st, dep).await;
     }
-    if st.cfg.demo {
-        submit::seed_examples(&st).await;
-    }
+    tokio::spawn(backup::run(st.clone()));
 
     tokio::select! {
         result = &mut server => return Ok(result??),
@@ -56,9 +61,10 @@ pub async fn run(args: ServeArgs) -> anyhow::Result<()> {
     // Remember what is running, refuse new work, let the apps finish, then leave.
     tracing::info!("shutting down; stopping all deployments");
     runner::mark_for_resume(&st).await;
+    let settings = backup::snapshot(&st).await.ok();
     st.shutdown.cancel();
     tokio::select! {
-        _ = runner::stop_all(&st) => {}
+        _ = futures::future::join(runner::stop_all(&st), backup::finish(&st, settings)) => {}
         _ = stop_signal()? => tracing::warn!("second signal; not waiting any longer"),
     }
     st.logs.flush().await;

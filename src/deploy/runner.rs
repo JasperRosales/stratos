@@ -3,7 +3,7 @@
 //! to it, and then supervises it until it is stopped, replaced or gives up.
 
 use crate::deploy::docker::{self, Container};
-use crate::deploy::process::{self, Group, Ran};
+use crate::deploy::process::{self, Group, Phase, Ran};
 use crate::deploy::{detect, git, ports, release};
 use crate::events::Event;
 use crate::gateway::Route;
@@ -30,6 +30,10 @@ const STABLE_AFTER: Duration = Duration::from_secs(60);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Upper bound on a whole teardown, before `stop` stops waiting for it.
 const STOP_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// What package managers keep of every download. It is several times the size of a
+/// release, and the next build is no faster for it.
+const DROP_DOWNLOADS: &str = "cd && rm -rf .npm/_cacache .cache/yarn .cache/pnpm .local/share/pnpm/store";
 
 /// How a deployment ended.
 enum End {
@@ -125,6 +129,15 @@ pub async fn set_status(state: &AppState, id: &str, status: &str) {
         tracing::error!(error = %e, deployment = id, "failed to set status");
     }
     let _ = state.events.send(Event::Deployment { id: id.to_string(), status: status.to_string() });
+}
+
+/// Kill an app that is up but no good. Its supervisor sees it exit, and starts it again.
+pub async fn restart(state: &AppState, id: &str, entry: &ProcEntry, why: &str) {
+    logs::system(state, id, &format!("{why}; restarting it")).await;
+    match &entry.container {
+        Some(name) => docker::kill_container(name).await,
+        None => process::signal_group(entry.pid.load(Ordering::Relaxed), libc::SIGKILL),
+    }
 }
 
 /// Does the app accept connections on `port`?
@@ -238,10 +251,10 @@ impl Run {
             .map_err(|e| End::Failed(format!("could not create the release: {e}")))?;
         self.fetch(&root).await?;
         let (dir, kind) = self.detect(&root).await?;
-
         if self.dep.driver == "docker" {
-            let _turn = self.turn_to_build().await?;
+            let turn = self.turn_to_build().await?;
             let ran = docker::build(&self.state, &self.dep, &dir, BUILD_TIMEOUT, &self.entry.token).await;
+            drop(turn);
             self.check_build(ran).await?;
             release::remove_dir(&self.state, &self.dep.id).await; // the image has it all
         } else {
@@ -249,6 +262,9 @@ impl Run {
             // Kept until now for builds that ask git for the version. An app may serve its whole directory.
             let _ = tokio::fs::remove_dir_all(root.join(".git")).await;
             self.dep.release_dir = Some(dir.to_string_lossy().into_owned());
+            let size = release::megabytes(release::size(root).await);
+            let left = release::free_space(&self.state.cfg.data_dir).map(release::megabytes).unwrap_or_default();
+            self.log(&format!("the release takes {size} of disk space; {left} left")).await;
         }
 
         self.dep.built = true;
@@ -316,6 +332,11 @@ impl Run {
             let subdir = self.dep.subdir.as_deref().unwrap_or_default();
             return Err(End::Failed(format!("the repository has no folder '{subdir}'")));
         }
+        // A link in the repository could lead anywhere on this server, and Docker would copy what is there.
+        let inside = |dir: &Path| Some(dir.canonicalize().ok()?.starts_with(root.canonicalize().ok()?));
+        if inside(&dir) != Some(true) {
+            return Err(End::Failed("the folder leads out of the repository".into()));
+        }
         // A Dockerfile describes itself, so with one the docker driver doesn't need to recognise the project.
         let itself = self.dep.driver == "docker" && dir.join("Dockerfile").is_file();
         let start = self.dep.start_override.as_deref().or(itself.then_some("(from Dockerfile)"));
@@ -342,14 +363,22 @@ impl Run {
     /// Builds take all the CPU and memory they can get. Too many at once would starve
     /// the running apps, or bring down a small server.
     async fn turn_to_build(&self) -> Result<SemaphorePermit<'_>, End> {
-        if let Ok(turn) = self.state.builds.try_acquire() {
-            return Ok(turn);
+        let turn = match self.state.builds.try_acquire() {
+            Ok(turn) => turn,
+            Err(_) => {
+                self.log("waiting for another build to finish").await;
+                tokio::select! {
+                    _ = self.entry.token.cancelled() => {
+                        return Err(End::Stopped("deployment cancelled while waiting to build"));
+                    }
+                    turn = self.state.builds.acquire() => turn.expect("the semaphore is never closed"),
+                }
+            }
+        };
+        if let Some(done) = release::make_room(&self.state).await {
+            self.log(&done).await;
         }
-        self.log("waiting for another build to finish").await;
-        tokio::select! {
-            _ = self.entry.token.cancelled() => Err(End::Stopped("deployment cancelled while waiting to build")),
-            turn = self.state.builds.acquire() => Ok(turn.expect("the semaphore is never closed")),
-        }
+        Ok(turn)
     }
 
     async fn run_build(&self, dir: &Path, kind: &str) -> Result<(), End> {
@@ -359,9 +388,6 @@ impl Run {
         };
         let _turn = self.turn_to_build().await?;
         self.log(&format!("building: {script}")).await;
-        // One pipe for both streams, so errors appear where they happened in the output.
-        let mut cmd = process::shell(&format!("exec 2>&1\n{script}"), dir);
-        process::low_priority(&mut cmd);
         let started = SystemTime::now();
         // Every deploy is a fresh checkout; without a cache, each would compile all dependencies again.
         let cache = (kind == "rust").then(|| release::cargo_cache(&self.state, &self.dep.env_id));
@@ -369,9 +395,20 @@ impl Run {
             if let Err(e) = release::link_cargo_cache(cache, dir).await {
                 return Err(End::Failed(format!("could not set up the build cache: {e}")));
             }
+        }
+        // One pipe for both streams, so errors appear where they happened in the output.
+        let script = format!("exec 2>&1\n{script}");
+        let mut cmd = process::shell(&self.state, &self.dep, &script, dir, Phase::Build)
+            .await
+            .map_err(|e| End::Failed(format!("could not prepare the build: {e}")))?;
+        if let Some(cache) = &cache {
             cmd.env("CARGO_TARGET_DIR", cache);
         }
         let ran = process::run(&self.state, &self.dep.id, cmd, BUILD_TIMEOUT, &self.entry.token).await;
+        // From inside the sandbox, because the build may have put a link anywhere in this path.
+        if let Ok(cmd) = process::shell(&self.state, &self.dep, DROP_DOWNLOADS, dir, Phase::Build).await {
+            let _ = process::run(&self.state, &self.dep.id, cmd, Duration::from_secs(60), &self.entry.token).await;
+        }
         self.check_build(ran).await?;
         if let Some(cache) = cache {
             release::take_cargo_binaries(cache, dir.into(), started)
@@ -387,6 +424,7 @@ impl Run {
                 self.log("build succeeded").await;
                 Ok(())
             }
+            Ok(Ran::Exited(137)) => Err(End::Failed("the build was killed, most likely because the server ran out of memory".into())),
             Ok(Ran::Exited(code)) => Err(End::Failed(format!("build failed with exit code {code}"))),
             Ok(Ran::TimedOut) => Err(End::Failed(format!("build timed out after {}m", BUILD_TIMEOUT.as_secs() / 60))),
             Ok(Ran::Cancelled) => Err(End::Stopped("deployment cancelled during build")),
@@ -442,6 +480,12 @@ impl Run {
                 }
             };
             self.entry.pid.store(0, Ordering::Relaxed);
+            if let Some(name) = &self.entry.container {
+                if code == 137 && docker::ran_out_of_memory(name).await {
+                    let limit = release::megabytes(self.state.cfg.app_memory);
+                    self.log(&format!("the app went over its memory limit of {limit}")).await;
+                }
+            }
             instance.reap().await;
 
             // Stop race: the app may have exited just as it was told to.
@@ -471,13 +515,11 @@ impl Run {
     }
 
     async fn start(&self, port: u16) -> anyhow::Result<Instance> {
-        // Read each time, so a restart picks up changed variables.
-        let vars: Vec<(String, String)> = sqlx::query_as("SELECT key, value FROM env_vars WHERE env_id = ?")
-            .bind(&self.dep.env_id)
-            .fetch_all(&self.state.db)
-            .await?;
-
         if self.dep.driver == "docker" {
+            let vars: Vec<(String, String)> = sqlx::query_as("SELECT key, value FROM env_vars WHERE env_id = ?")
+                .bind(&self.dep.env_id)
+                .fetch_all(&self.state.db)
+                .await?;
             self.log(&format!("starting container (port {port})")).await;
             let container = Container::launch(&self.state, &self.dep, port, vars).await?;
             let _ = sqlx::query("UPDATE deployments SET container_id = ?, pid = NULL WHERE id = ?")
@@ -489,7 +531,7 @@ impl Run {
         }
 
         self.log(&format!("starting: {} (port {port})", self.dep.start_command.as_deref().unwrap_or_default())).await;
-        let group = process::launch(&self.state, &self.dep, &self.env, port, vars)?;
+        let group = process::launch(&self.state, &self.dep, &self.env, port).await?;
         self.entry.pid.store(group.pid, Ordering::Relaxed);
         // Recorded so that the next server can clean up if this one is killed.
         let _ = sqlx::query("UPDATE deployments SET pid = ? WHERE id = ?")
@@ -516,7 +558,8 @@ impl Run {
             guard = self.state.admission.lock() => guard,
         };
         self.status("running").await;
-        if self.entry.is_serving() {
+        if let Some(route) = self.entry.route.get() {
+            route.answered();
             return; // back after a crash; the route still points here
         }
         let route = Route::new(&self.dep.id, &self.dep.env_id, port);

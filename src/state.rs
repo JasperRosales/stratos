@@ -1,3 +1,4 @@
+use crate::backup::Backup;
 use crate::config::Config;
 use crate::events::Event;
 use crate::gateway::{Gateway, Route};
@@ -58,6 +59,7 @@ pub struct AppStateInner {
     pub ports: Arc<Mutex<HashSet<u16>>>,
     /// One permit per build that may run at the same time
     pub builds: tokio::sync::Semaphore,
+    pub backup: Option<Backup>,
     /// Serialises the decisions about which deployment owns an environment.
     pub admission: tokio::sync::Mutex<()>,
     /// Cancelled when the server begins shutting down.
@@ -71,6 +73,7 @@ pub async fn new(db: SqlitePool, cfg: Config) -> anyhow::Result<AppState> {
     let logs = LogHub::start(db.clone()).await?;
     Ok(Arc::new(AppStateInner {
         builds: tokio::sync::Semaphore::new(cfg.max_builds),
+        backup: Backup::new(&cfg),
         db,
         cfg,
         procs: DashMap::new(),

@@ -111,6 +111,8 @@ function duration(s) {
 }
 
 const IN_PROGRESS = ["queued", "building", "starting"];
+/** Its release is still there, or can be built again from the same commit. */
+const canRun = (d) => d.built || (d.commit_sha != null && isLink(d.repo));
 const isLive = (d) => ["running", "unhealthy", ...IN_PROGRESS].includes(d.status);
 
 function statusMark(status) {
@@ -319,13 +321,17 @@ function overviewPage() {
   document.title = "Stratos";
   const update = () => {
     const { services, platform } = overview;
+    const backupProblem = platform.backup?.error
+      ? [h("p", { class: "notice" }, `The settings are not being backed up: ${platform.backup.error}.`)]
+      : [];
     if (!services.length) {
-      show(
+      show([
+        ...backupProblem,
         h("div", { class: "empty" },
           h("h1", {}, "Nothing deployed yet"),
-          h("p", {}, "Point Stratos at a directory with a Node, Rust, Python or static project. It builds it, runs it, and gives it an address."),
-          h("pre", {}, "stratos deploy ./my-app --app my-app")),
-      );
+          h("p", {}, "Give Stratos a link to a git repository with a Node, Rust, Python or static project. It builds it, runs it, and gives it an address."),
+          h("pre", {}, "stratos deploy https://github.com/you/app")),
+      ]);
       return;
     }
     const sum = (f) => services.reduce((total, s) => total + f(s), 0);
@@ -352,7 +358,12 @@ function overviewPage() {
               h("th", { class: "number medium" }, "Memory"),
               h("th", { class: "number wide" }, "Deployed"))),
           h("tbody", {}, services.map(serviceRow)))),
-      h("p", { class: "hint" }, `Stratos ${platform.version}, up ${duration(platform.uptime_seconds)}`),
+      ...backupProblem,
+      h("p", { class: "hint" }, [
+        `Stratos ${platform.version}, up ${duration(platform.uptime_seconds)}`,
+        { none: "apps are not isolated from each other", partial: "apps are only partly isolated from each other" }[platform.isolation],
+        platform.backup?.saved_at && "settings backed up to GitHub",
+      ].filter(Boolean).join(" · ")),
     ]);
   };
   return { update, close() {} };
@@ -426,10 +437,7 @@ function servicePage(envId) {
     const shown = serving ?? latest;
     const canWrite = overview.can_write;
     const pending = latest && latest.id !== serving?.id && isLive(latest) ? latest : null;
-    // A release is as old as its first deployment; only older ones can be rolled back to.
-    const born = (release) => deployments.findLast((d) => d.release_id === release)?.created_at;
-    const current = shown?.release_id ? born(shown.release_id) : shown?.created_at;
-    const canRollBack = deployments.some((d) => d.built && d.started_at && born(d.release_id) < current);
+    const canRollBack = deployments.some((d) => canRun(d) && d.started_at && d.released_at < shown?.released_at);
     const url = urlOf(s.address);
     head.replaceChildren(
       h("div", { class: "head" },
@@ -470,8 +478,8 @@ function servicePage(envId) {
           d.commit_sha && h("span", { class: "commit" }, h("span", { class: "id" }, d.commit_sha.slice(0, 7)), ` ${d.commit_message}`),
           h("span", { class: "when" }, h("span", { class: "id" }, shortId(d.id)), ` · ${ago(d.created_at)}`,
             d.release_id && d.release_id !== d.id && ` · release ${shortId(d.release_id)}`)),
-        overview.can_write && !isLive(d) && d.built && d.id !== s.serving?.id
-          && h("button", { class: "quiet", title: "Run this release again, without rebuilding", onclick: (e) => act(e.target, post(path(d.id, "/start"))) }, "Run again"))));
+        overview.can_write && !isLive(d) && canRun(d) && d.id !== s.serving?.id
+          && h("button", { class: "quiet", title: d.built ? "Run this release again, without rebuilding" : "Build this commit again and run it", onclick: (e) => act(e.target, post(path(d.id, "/start"))) }, "Run again"))));
   }
 
   let varsSeen = "";

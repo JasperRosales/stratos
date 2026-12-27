@@ -1,6 +1,7 @@
 //! Accepting work: new deployments, relaunches and rollbacks. Everything here
 //! runs under `state.admission`, so concurrent requests are decided one by one.
 
+use crate::backup::Snapshot;
 use crate::deploy::git::Source;
 use crate::deploy::{release, runner};
 use crate::error::{find_deployment, ApiError, ApiResult};
@@ -43,6 +44,7 @@ pub async fn deploy(state: &AppState, req: DeployRequest) -> ApiResult<Deploymen
     let app = find_or_create_app(state, &app_name).await?;
     let env = find_or_create_env(state, &app, req.env.trim()).await?;
 
+    let now = chrono::Utc::now().to_rfc3339();
     let dep = Deployment {
         id: uuid::Uuid::new_v4().to_string(),
         app_id: app.id,
@@ -62,10 +64,11 @@ pub async fn deploy(state: &AppState, req: DeployRequest) -> ApiResult<Deploymen
         pid: None,
         container_id: None,
         restarts: 0,
-        created_at: chrono::Utc::now().to_rfc3339(),
+        created_at: now.clone(),
         started_at: None,
         release_id: None,
         release_dir: None,
+        released_at: now,
         built: false,
     };
     let note = format!("queued {} deployment of '{}' into env '{}'", dep.driver, app.name, env.name);
@@ -87,7 +90,8 @@ pub async fn relaunch(state: &AppState, id: &str) -> ApiResult<Deployment> {
     copy_of(state, from, "restarted from deployment").await
 }
 
-/// Go back to the release before the one an environment is on now.
+/// Go back to the release before the one an environment is on now. If that has
+/// been deleted to save space, it is built again from the same commit.
 pub async fn rollback(state: &AppState, env: &Environment) -> ApiResult<Deployment> {
     let _admission = admit(state).await?;
 
@@ -102,22 +106,15 @@ pub async fn rollback(state: &AppState, env: &Environment) -> ApiResult<Deployme
         .await?
         .ok_or_else(|| ApiError::bad_request("nothing has run in this environment yet"))?,
     };
-    // A release is as old as its first deployment; relaunches don't make it newer.
     let previous: Option<Deployment> = sqlx::query_as(
-        "SELECT * FROM deployments d WHERE env_id = ?1 AND built = 1 AND started_at IS NOT NULL \
-         AND (SELECT MIN(created_at) FROM deployments WHERE release_id = d.release_id) \
-           < (SELECT MIN(created_at) FROM deployments WHERE id = ?2 OR release_id = ?3) \
-         ORDER BY (SELECT MIN(created_at) FROM deployments WHERE release_id = d.release_id) DESC LIMIT 1",
+        "SELECT * FROM deployments WHERE env_id = ? AND released_at < ? AND started_at IS NOT NULL \
+         AND (built = 1 OR commit_sha IS NOT NULL) ORDER BY released_at DESC, built DESC LIMIT 1",
     )
     .bind(&env.id)
-    .bind(&current.id)
-    .bind(&current.release_id)
+    .bind(&current.released_at)
     .fetch_optional(&state.db)
     .await?;
     let previous = previous.ok_or_else(|| ApiError::bad_request("there is no earlier release to roll back to"))?;
-    if !release::exists(&previous).await {
-        return Err(ApiError::bad_request("the previous release is no longer on disk"));
-    }
     copy_of(state, previous, "rolled back to the release of deployment").await
 }
 
@@ -149,10 +146,18 @@ async fn copy_of(state: &AppState, from: Deployment, why: &str) -> ApiResult<Dep
 
 /// Record a deployment and hand it to the engine.
 async fn enqueue(state: &AppState, dep: &Deployment, app: &str, env: &str, note: &str) -> ApiResult<()> {
+    record(state, dep, note).await?;
+    runner::supersede_pending(state, &dep.env_id, &dep.id).await;
+    runner::launch(state, dep.clone(), app, env);
+    runner::set_status(state, &dep.id, "queued").await; // announces it to the dashboard
+    Ok(())
+}
+
+async fn record(state: &AppState, dep: &Deployment, note: &str) -> ApiResult<()> {
     sqlx::query(
         "INSERT INTO deployments (id, app_id, env_id, status, driver, repo, branch, subdir, commit_sha, commit_message, \
-         build_command, start_command, build_override, start_override, created_at, release_id, release_dir, built) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         build_command, start_command, build_override, start_override, created_at, release_id, release_dir, released_at, built) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&dep.id)
     .bind(&dep.app_id)
@@ -171,14 +176,73 @@ async fn enqueue(state: &AppState, dep: &Deployment, app: &str, env: &str, note:
     .bind(&dep.created_at)
     .bind(&dep.release_id)
     .bind(&dep.release_dir)
+    .bind(&dep.released_at)
     .bind(dep.built)
     .execute(&state.db)
     .await?;
     logs::system(state, &dep.id, note).await;
-    runner::supersede_pending(state, &dep.env_id, &dep.id).await;
-    runner::launch(state, dep.clone(), app, env);
-    runner::set_status(state, &dep.id, "queued").await; // announces it to the dashboard
     Ok(())
+}
+
+/// Recreate the apps in a backup that aren't here, and deploy what was running.
+/// Returns how many there were.
+pub async fn restore(state: &AppState, snapshot: &Snapshot) -> ApiResult<usize> {
+    let _admission = admit(state).await?;
+    let present: Vec<String> = sqlx::query_scalar("SELECT name FROM apps").fetch_all(&state.db).await?;
+    let missing: Vec<_> = snapshot.apps.iter().filter(|app| !present.contains(&app.name)).collect();
+    for settings in &missing {
+        let app = find_or_create_app(state, &settings.name).await?;
+        sqlx::query("UPDATE apps SET description = ? WHERE id = ?")
+            .bind(&settings.description)
+            .bind(&app.id)
+            .execute(&state.db)
+            .await?;
+        for settings in &settings.environments {
+            let env = find_or_create_env(state, &app, &settings.name).await?;
+            for (key, value) in &settings.vars {
+                sqlx::query("INSERT INTO env_vars (id, env_id, key, value) VALUES (?, ?, ?, ?)")
+                    .bind(uuid::Uuid::new_v4().to_string())
+                    .bind(&env.id)
+                    .bind(key)
+                    .bind(value)
+                    .execute(&state.db)
+                    .await?;
+            }
+            let Some(from) = settings.deployed.clone() else { continue };
+            let dep = Deployment {
+                id: uuid::Uuid::new_v4().to_string(),
+                app_id: app.id.clone(),
+                env_id: env.id.clone(),
+                status: if from.stopped { "stopped" } else { "queued" }.into(),
+                driver: from.driver,
+                repo: from.repo,
+                branch: from.branch,
+                subdir: from.subdir,
+                commit_sha: from.commit_sha,
+                commit_message: from.commit_message,
+                build_command: None,
+                start_command: None,
+                build_override: from.build_override,
+                start_override: from.start_override,
+                port: None,
+                pid: None,
+                container_id: None,
+                restarts: 0,
+                created_at: chrono::Utc::now().to_rfc3339(),
+                started_at: None,
+                release_id: None,
+                release_dir: None,
+                released_at: from.released_at,
+                built: false,
+            };
+            if from.stopped {
+                record(state, &dep, "restored from the backup; it was stopped").await?;
+            } else {
+                enqueue(state, &dep, &app.name, &env.name, "restored from the backup").await?;
+            }
+        }
+    }
+    Ok(missing.len())
 }
 
 /// A name taken from the link must not replace an app that comes from elsewhere:

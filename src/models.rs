@@ -50,6 +50,8 @@ pub struct Deployment {
     pub release_id: Option<String>,
     /// Directory the app runs in (None: docker image)
     pub release_dir: Option<String>,
+    /// When the release was first deployed, however often it has been started or rebuilt since
+    pub released_at: String,
     /// The artifact exists, so this can be relaunched without rebuilding
     pub built: bool,
 }
@@ -230,6 +232,10 @@ pub struct Health {
     pub demo: bool,
     /// Suffix of the hostnames apps are served at
     pub domain: String,
+    /// How well apps running as local processes are kept apart: "full", "partial" or "none"
+    pub isolation: String,
+    /// The settings are being backed up; None if that isn't set up
+    pub backup: Option<crate::backup::Status>,
 }
 
 #[derive(Debug, Serialize)]

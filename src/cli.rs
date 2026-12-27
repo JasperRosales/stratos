@@ -186,7 +186,7 @@ pub async fn run(cmd: Command) -> Result<()> {
             let service = find_service(&c, &app, &env).await?;
             c.put(&format!("/api/environments/{}/vars", text(&service["env_id"])), json!({ "key": key, "value": value }))
                 .await?;
-            println!("set {key} for {app}/{env} (applies when the app next starts)");
+            println!("set {key} for {app}/{env} (deploy again to apply it)");
             Ok(())
         }
     }
