@@ -1,5 +1,6 @@
 use crate::error::{find_app, ApiError, ApiResult};
-use crate::models::{App, AppDetail, CreateApp, CreateEnv, EnvSummary, Environment};
+use crate::deploy::{release, runner};
+use crate::models::{valid_name, App, AppDetail, CreateApp, CreateEnv, EnvSummary, Environment, LIVE};
 use crate::state::AppState;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -12,7 +13,7 @@ fn now() -> String {
 
 pub async fn create_app(State(state): State<AppState>, Json(req): Json<CreateApp>) -> ApiResult<(StatusCode, Json<App>)> {
     let name = req.name.trim();
-    if name.is_empty() || name.len() > 64 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+    if !valid_name(name, 64) {
         return Err(ApiError::bad_request("app name must be 1-64 chars: alphanumeric, '-' or '_'"));
     }
 
@@ -47,42 +48,30 @@ pub async fn list_apps(State(state): State<AppState>) -> ApiResult<Json<Vec<App>
 
 pub async fn get_app(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<AppDetail>> {
     let app = find_app(&state, &id).await?;
-    let envs = sqlx::query_as::<_, Environment>("SELECT * FROM environments WHERE app_id = ? ORDER BY name")
-        .bind(&app.id)
-        .fetch_all(&state.db)
-        .await?;
-
-    let mut summaries = Vec::with_capacity(envs.len());
-    for env in envs {
-        let active = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM deployments WHERE env_id = ? AND status IN \
-             ('queued','building','starting','running','unhealthy')",
-        )
-        .bind(&env.id)
-        .fetch_one(&state.db)
-        .await
-        .unwrap_or(0);
-        summaries.push(EnvSummary { env, active_deployments: active });
-    }
-    Ok(Json(AppDetail { app, environments: summaries }))
+    let environments = sqlx::query_as::<_, EnvSummary>(&format!(
+        "SELECT e.*, (SELECT COUNT(*) FROM deployments d WHERE d.env_id = e.id AND d.status IN {LIVE}) \
+         AS active_deployments FROM environments e WHERE app_id = ? ORDER BY name"
+    ))
+    .bind(&app.id)
+    .fetch_all(&state.db)
+    .await?;
+    Ok(Json(AppDetail { app, environments }))
 }
 
 pub async fn delete_app(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<StatusCode> {
     let app = find_app(&state, &id).await?;
 
-    // Stop everything live under this app first.
-    let live = sqlx::query_as::<_, crate::models::Deployment>(
-        "SELECT * FROM deployments WHERE app_id = ? AND status IN \
-         ('queued','building','starting','running','unhealthy')",
-    )
-    .bind(&app.id)
-    .fetch_all(&state.db)
-    .await?;
-
-    for dep in live {
-        crate::deploy::ports::stop(&state, &dep.id).await;
-    }
+    // Keep new deployments out while we stop the live ones and delete the rest.
+    let _admission = state.admission.lock().await;
+    let deployments: Vec<(String, String)> = sqlx::query_as("SELECT id, driver FROM deployments WHERE app_id = ?")
+        .bind(&app.id)
+        .fetch_all(&state.db)
+        .await?;
+    futures::future::join_all(deployments.iter().map(|(id, _)| runner::stop(&state, id))).await;
     sqlx::query("DELETE FROM apps WHERE id = ?").bind(&app.id).execute(&state.db).await?;
+    for (id, driver) in &deployments {
+        release::discard(&state, id, driver).await;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -93,7 +82,7 @@ pub async fn create_env(
 ) -> ApiResult<(StatusCode, Json<Environment>)> {
     let app = find_app(&state, &app_id).await?;
     let name = req.name.trim();
-    if name.is_empty() || name.len() > 32 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+    if !valid_name(name, 32) {
         return Err(ApiError::bad_request("env name must be 1-32 chars: alphanumeric, '-' or '_'"));
     }
 

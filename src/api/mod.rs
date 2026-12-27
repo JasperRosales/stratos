@@ -1,28 +1,27 @@
+use crate::error::ApiError;
 use crate::state::AppState;
+use crate::{events, gateway};
 use axum::body::Body;
 use axum::extract::{Request, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
+/// Does this request carry the API key (or is none needed)?
+pub fn has_key(state: &AppState, headers: &HeaderMap) -> bool {
+    let Some(expected) = &state.cfg.api_key else { return true };
+    let given = headers.get("x-api-key").map(|v| v.as_bytes()).unwrap_or_default();
+    // Compare every byte regardless of where they differ, so timing reveals nothing about the key.
+    given.len() == expected.len() && given.iter().zip(expected.as_bytes()).fold(0, |acc, (a, b)| acc | (a ^ b)) == 0
+}
+
 /// Optional API-key auth: if `STRATOS_API_KEY` is set on the server, every /api request
 /// except the index and the health check must include a matching `X-API-Key` header.
+/// With `--demo`, reading is open to everyone, apart from environment variables.
 pub async fn auth(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    if let Some(expected) = &state.cfg.api_key {
-        let ok = req
-            .headers()
-            .get("x-api-key")
-            .and_then(|v| v.to_str().ok())
-            .map(|v| v == expected)
-            .unwrap_or(false);
-        if !ok {
-            return (
-                StatusCode::UNAUTHORIZED,
-                [(header::CONTENT_TYPE, "application/json")],
-                r#"{"error":"missing or invalid X-API-Key"}"#,
-            )
-                .into_response();
-        }
+    let open = state.cfg.demo && req.method() == Method::GET && !req.uri().path().contains("/vars");
+    if !open && !has_key(&state, req.headers()) {
+        return ApiError { status: StatusCode::UNAUTHORIZED, message: "missing or invalid X-API-Key".into() }.into_response();
     }
     next.run(req).await
 }
@@ -34,7 +33,11 @@ pub async fn index() -> Response {
         "version": env!("CARGO_PKG_VERSION"),
         "endpoints": {
             "apps": ["GET/POST /api/apps", "GET/DELETE /api/apps/{id}", "POST/GET /api/apps/{id}/environments"],
-            "environments": ["GET/PUT/DELETE /api/environments/{id}/vars"],
+            "environments": [
+                "GET/PUT/DELETE /api/environments/{id}/vars",
+                "POST /api/environments/{id}/rollback",
+                "GET /api/environments/{id}/metrics?seconds="
+            ],
             "deployments": [
                 "POST /api/deployments (deploy from source dir)",
                 "GET /api/deployments?app=&env=&status=",
@@ -45,7 +48,8 @@ pub async fn index() -> Response {
                 "GET /api/deployments/{id}/logs/stream (SSE)",
                 "GET /api/deployments/{id}/metrics?points="
             ],
-            "platform": ["GET /api/health"]
+            "platform": ["GET /api/health", "GET /api/overview", "GET /api/events (SSE)"],
+            "apps_served_at": ["http://{app}.{domain}/", "http://{app}--{env}.{domain}/", "/run/{app}/{env}/"]
         }
     });
     Response::builder()
@@ -58,10 +62,11 @@ pub async fn index() -> Response {
 pub mod apps;
 pub mod deployments;
 pub mod envs;
+pub mod ui;
 
 /// Build the full application router.
 pub fn routes(state: crate::state::AppState) -> axum::Router {
-    use axum::routing::{delete, get, post};
+    use axum::routing::{any, delete, get, post};
     use axum::middleware;
 
     // Open to everyone, so load balancers (e.g. Render's health check) and visitors can reach them.
@@ -74,7 +79,9 @@ pub fn routes(state: crate::state::AppState) -> axum::Router {
         .route("/apps", get(apps::list_apps).post(apps::create_app))
         .route("/apps/{id}", get(apps::get_app).delete(apps::delete_app))
         .route("/apps/{id}/environments", get(apps::list_envs).post(apps::create_env))
-        // env vars
+        // environments
+        .route("/environments/{id}/rollback", post(deployments::rollback))
+        .route("/environments/{id}/metrics", get(deployments::env_metrics))
         .route("/environments/{id}/vars", get(envs::list_vars).put(envs::put_var))
         .route("/environments/{id}/vars/{key}", delete(envs::delete_var))
         // deployments
@@ -85,9 +92,19 @@ pub fn routes(state: crate::state::AppState) -> axum::Router {
         .route("/deployments/{id}/logs", get(deployments::get_logs))
         .route("/deployments/{id}/logs/stream", get(deployments::stream_logs))
         .route("/deployments/{id}/metrics", get(deployments::get_metrics))
+        // dashboard
+        .route("/overview", get(deployments::overview))
+        .route("/events", get(events::stream))
         .layer(middleware::from_fn_with_state(state.clone(), auth));
 
-    let api = public.merge(protected).with_state(state);
-    axum::Router::new().route("/", get(index)).nest("/api", api)
+    axum::Router::new()
+        .route("/", get(ui::home))
+        .route("/assets/{file}", get(ui::asset))
+        .route("/run/{app}/{env}", any(gateway::add_slash))
+        .route("/run/{app}/{env}/", any(gateway::by_path))
+        .route("/run/{app}/{env}/{*rest}", any(gateway::by_path))
+        .nest("/api", public.merge(protected))
+        .fallback(|| async { ApiError::not_found("no such page") })
+        .layer(middleware::from_fn_with_state(state.clone(), gateway::by_host))
+        .with_state(state)
 }
-

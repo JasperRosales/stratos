@@ -1,0 +1,432 @@
+//! End-to-end tests: each one runs the real binary against a throwaway data
+//! directory and deploys real processes. They need `python3` on the PATH.
+
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Answers every request with the contents of `version`, after `delay` seconds.
+const WEB_APP: &str = r#"
+import http.server, os, time
+version, delay = open("version").read(), float(os.environ.get("DELAY", 0))
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        time.sleep(delay)
+        self.send_response(200); self.send_header("Content-Length", str(len(version))); self.end_headers()
+        self.wfile.write(version.encode())
+    def log_message(self, *a): pass
+http.server.ThreadingHTTPServer(("127.0.0.1", int(os.environ["PORT"])), H).serve_forever()
+"#;
+
+struct Platform {
+    child: Child,
+    port: u16,
+    app_ports: u16,
+    dir: PathBuf,
+    args: Vec<String>,
+    http: reqwest::Client,
+}
+
+impl Platform {
+    async fn start(args: &[&str]) -> Self {
+        static NEXT: AtomicU16 = AtomicU16::new(0);
+        // Separate ranges, below the ephemeral ports, so that parallel tests can't collide.
+        let base = 20_000 + NEXT.fetch_add(1, Ordering::Relaxed) * 100;
+        let dir = std::env::temp_dir().join(format!("stratos-test-{}-{base}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let http = reqwest::Client::new();
+        let mut p = Self { child: spawn(base, &dir, &args), port: base, app_ports: base + 1, dir, args, http };
+        p.ready().await;
+        p
+    }
+
+    async fn ready(&mut self) {
+        until("the server is up", || async { self.http.get(self.url("/api/health")).send().await.is_ok().then_some(()) }).await;
+    }
+
+    /// SIGTERM, wait for the exit, start again on the same data.
+    async fn restart(&mut self) {
+        self.terminate().await;
+        self.child = spawn(self.port, &self.dir, &self.args);
+        self.ready().await;
+    }
+
+    async fn terminate(&mut self) {
+        unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while self.child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "server ignored SIGTERM");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.port)
+    }
+
+    /// A source directory containing `files`.
+    fn source(&self, name: &str, files: &[(&str, &str)]) -> PathBuf {
+        let dir = self.dir.join("src").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (file, content) in files {
+            std::fs::write(dir.join(file), content).unwrap();
+        }
+        dir
+    }
+
+    fn web_app(&self, version: &str) -> PathBuf {
+        self.source("web", &[("app.py", WEB_APP), ("version", version)])
+    }
+
+    async fn call(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+        let mut req = self.http.request(method.parse().unwrap(), self.url(path));
+        if let Some(body) = body {
+            req = req.json(&body);
+        }
+        let res = req.send().await.unwrap();
+        (res.status().as_u16(), serde_json::from_str(&res.text().await.unwrap()).unwrap_or_default())
+    }
+
+    async fn get(&self, path: &str) -> Value {
+        let (status, body) = self.call("GET", path, None).await;
+        assert_eq!(status, 200, "GET {path}: {body}");
+        body
+    }
+
+    async fn deploy(&self, app: &str, source: &Path, more: Value) -> String {
+        let mut body = json!({ "app": app, "source_dir": source, "start_command": "exec python3 -u app.py" });
+        body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let (status, body) = self.call("POST", "/api/deployments", Some(body)).await;
+        assert_eq!(status, 202, "{body}");
+        body["deployment"]["id"].as_str().unwrap().to_string()
+    }
+
+    /// Wait for one of `statuses`; returns the deployment.
+    async fn wait(&self, id: &str, statuses: &[&str]) -> Value {
+        let path = format!("/api/deployments/{id}");
+        until(&format!("{id} is {statuses:?}"), || async {
+            Some(self.get(&path).await).filter(|d| statuses.contains(&d["status"].as_str().unwrap()))
+        })
+        .await
+    }
+
+    async fn deploy_live(&self, app: &str, source: &Path, more: Value) -> Value {
+        let id = self.deploy(app, source, more).await;
+        let dep = self.wait(&id, &["running", "failed", "crashed", "stopped"]).await;
+        assert_eq!(dep["status"], "running", "{:#?}", self.logs(&id).await);
+        dep
+    }
+
+    async fn logs(&self, id: &str) -> Vec<String> {
+        let rows = self.get(&format!("/api/deployments/{id}/logs?limit=5000")).await;
+        rows.as_array().unwrap().iter().map(|r| r["message"].as_str().unwrap().to_string()).collect()
+    }
+
+    /// Fetch an app through the gateway.
+    async fn visit(&self, path: &str) -> Result<String, String> {
+        let res = self.http.get(self.url(path)).send().await.map_err(|e| e.to_string())?;
+        let status = res.status();
+        let text = res.text().await.map_err(|e| e.to_string())?;
+        if status.is_success() { Ok(text) } else { Err(format!("{status}: {text}")) }
+    }
+}
+
+impl Drop for Platform {
+    fn drop(&mut self) {
+        unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn spawn(port: u16, dir: &Path, args: &[String]) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_stratos"))
+        .args(["serve", "--port", &port.to_string(), "--port-base", &(port + 1).to_string()])
+        .args(["--restart-backoff-ms", "50", "--db"])
+        .arg(dir.join("data/stratos.db"))
+        .args(args)
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env("RUST_LOG", "error")
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+/// Poll until `check` returns something, for at most 20 seconds.
+async fn until<T, F: std::future::Future<Output = Option<T>>>(what: &str, mut check: impl FnMut() -> F) -> T {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(value) = check().await {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting until {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn port_open(port: u16) -> bool {
+    std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+}
+
+#[tokio::test]
+async fn redeploying_and_rolling_back_drops_no_requests() {
+    let p = Arc::new(Platform::start(&[]).await);
+    let source = p.web_app("one");
+    p.deploy_live("web", &source, json!({})).await;
+    assert_eq!(p.visit("/run/web/prod/").await.unwrap(), "one");
+
+    // Keep requests coming from several clients throughout.
+    let (done, served) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+    let clients: Vec<_> = (0..4)
+        .map(|_| {
+            let (p, done, served) = (p.clone(), done.clone(), served.clone());
+            tokio::spawn(async move {
+                while !done.load(Ordering::Relaxed) {
+                    let body = p.visit("/run/web/prod/").await.expect("a request failed during a deploy");
+                    assert!(["one", "two", "three"].contains(&body.as_str()), "{body}");
+                    served.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        })
+        .collect();
+
+    p.web_app("two");
+    let second = p.deploy_live("web", &source, json!({ "build_command": "sleep 0.3" })).await;
+    assert_eq!(p.visit("/run/web/prod/").await.unwrap(), "two");
+    p.web_app("three");
+    p.deploy_live("web", &source, json!({})).await;
+    assert_eq!(p.visit("/run/web/prod/").await.unwrap(), "three");
+
+    // Each rollback goes one release further back, and doesn't build anything.
+    let rollback = format!("/api/environments/{}/rollback", second["env_id"].as_str().unwrap());
+    for expected in ["two", "one"] {
+        let (status, dep) = p.call("POST", &rollback, None).await;
+        assert_eq!(status, 202, "{dep}");
+        let id = dep["id"].as_str().unwrap();
+        p.wait(id, &["running"]).await;
+        assert_eq!(p.visit("/run/web/prod/").await.unwrap(), expected);
+        assert!(!p.logs(id).await.iter().any(|l| l.starts_with("building:")));
+    }
+    let (status, body) = p.call("POST", &rollback, None).await;
+    assert_eq!((status, body["error"].as_str().unwrap()), (400, "there is no earlier release to roll back to"));
+
+    done.store(true, Ordering::Relaxed);
+    for client in clients {
+        client.await.unwrap();
+    }
+    assert!(served.load(Ordering::Relaxed) > 100);
+}
+
+#[tokio::test]
+async fn a_replaced_deployment_finishes_its_requests() {
+    let p = Arc::new(Platform::start(&[]).await);
+    let source = p.web_app("old");
+    let old = p.deploy_live("web", &source, json!({ "start_command": "DELAY=1.5 exec python3 app.py" })).await;
+    let slow = tokio::spawn({
+        let p = p.clone();
+        async move { p.visit("/run/web/prod/").await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    p.web_app("new");
+    p.deploy_live("web", &source, json!({})).await;
+    assert!(!slow.is_finished(), "the switch should have happened during the slow request");
+    assert_eq!(p.visit("/run/web/prod/").await.unwrap(), "new");
+    assert_eq!(slow.await.unwrap().unwrap(), "old");
+    p.wait(old["id"].as_str().unwrap(), &["stopped"]).await;
+}
+
+#[tokio::test]
+async fn a_failed_deploy_leaves_the_old_one_serving() {
+    let p = Platform::start(&[]).await;
+    let source = p.web_app("good");
+    p.deploy_live("web", &source, json!({})).await;
+    p.web_app("bad");
+
+    for broken in [json!({ "build_command": "echo nope; exit 7" }), json!({ "start_command": "exit 1" })] {
+        let id = p.deploy("web", &source, broken).await;
+        p.wait(&id, &["failed", "crashed"]).await;
+        assert_eq!(p.visit("/run/web/prod/").await.unwrap(), "good");
+    }
+    let releases = std::fs::read_dir(p.dir.join("data/releases")).unwrap().count();
+    assert_eq!(releases, 2, "the failed build's snapshot should be gone");
+}
+
+#[tokio::test]
+async fn an_app_that_dies_on_boot_is_retried_then_marked_crashed() {
+    let p = Platform::start(&[]).await;
+    let source = p.source("dying", &[]);
+    let id = p.deploy("dying", &source, json!({ "start_command": "echo last words; exit 3" })).await;
+    let dep = p.wait(&id, &["crashed"]).await;
+    assert_eq!(dep["restarts"], 3);
+    let logs = p.logs(&id).await;
+    assert_eq!(logs.iter().filter(|l| *l == "last words").count(), 4);
+    assert!(logs.last().unwrap().contains("giving up after 3 restarts"), "{logs:#?}");
+}
+
+#[tokio::test]
+async fn stopping_takes_the_whole_process_tree_down() {
+    let p = Platform::start(&[]).await;
+    let source = p.web_app("x");
+    // Behind a wrapper that doesn't forward signals, as npm and shell scripts do.
+    let wrapped = json!({ "start_command": "python3 app.py & wait; true" });
+    let dep = p.deploy_live("tree", &source, wrapped).await;
+    let port = dep["port"].as_u64().unwrap() as u16;
+    assert!(port_open(port));
+    let id = dep["id"].as_str().unwrap();
+    let (status, _) = p.call("POST", &format!("/api/deployments/{id}/stop"), None).await;
+    assert_eq!((status, port_open(port)), (200, false));
+    assert_eq!(p.wait(id, &["stopped"]).await["status"], "stopped");
+    assert!(p.visit("/run/tree/prod/").await.unwrap_err().starts_with("404"));
+
+    // Also while it is still starting up.
+    let id = p.deploy("tree", &source, json!({ "start_command": "touch started; sleep 60 & sleep 61; true" })).await;
+    let release = p.dir.join("data/releases").join(&id);
+    until("it has started", || async { release.join("started").exists().then_some(()) }).await;
+    let begun = Instant::now();
+    p.call("POST", &format!("/api/deployments/{id}/stop"), None).await;
+    assert_eq!(p.wait(&id, &["stopped", "failed"]).await["status"], "stopped");
+    assert!(begun.elapsed() < Duration::from_secs(4));
+}
+
+#[tokio::test]
+async fn running_apps_survive_a_platform_restart() {
+    let mut p = Platform::start(&[]).await;
+    let source = p.web_app("still here");
+    let kept = p.deploy_live("kept", &source, json!({})).await;
+    let stopped = p.deploy_live("stopped", &source, json!({})).await;
+    p.call("POST", &format!("/api/deployments/{}/stop", stopped["id"].as_str().unwrap()), None).await;
+    std::fs::remove_dir_all(&source).unwrap(); // the release doesn't need it
+
+    p.terminate().await;
+    assert!(!port_open(kept["port"].as_u64().unwrap() as u16), "the app outlived the platform");
+    p.restart().await;
+
+    p.wait(kept["id"].as_str().unwrap(), &["running"]).await;
+    assert_eq!(p.visit("/run/kept/prod/").await.unwrap(), "still here");
+    assert_eq!(p.get(&format!("/api/deployments/{}", stopped["id"].as_str().unwrap())).await["status"], "stopped");
+}
+
+#[tokio::test]
+async fn concurrent_deploys_get_their_own_ports() {
+    let p = Platform::start(&[]).await;
+    let source = p.web_app("x");
+    let names: Vec<String> = (0..8).map(|i| format!("app{i}")).collect();
+    let deployed = futures::future::join_all(names.iter().map(|n| p.deploy_live(n, &source, json!({})))).await;
+    let mut ports: Vec<u64> = deployed.iter().map(|d| d["port"].as_u64().unwrap()).collect();
+    ports.sort_unstable();
+    let expected: Vec<u64> = (0..8).map(|i| p.app_ports as u64 + i).collect();
+    assert_eq!(ports, expected);
+
+    // Racing into a single environment must leave exactly one of them.
+    let ids = futures::future::join_all((0..5).map(|_| p.deploy("race", &source, json!({})))).await;
+    until("one deployment is left", || async {
+        let all = p.get("/api/deployments?app=race").await;
+        let count = |s: &str| all.as_array().unwrap().iter().filter(|d| d["status"] == s).count();
+        (count("running") == 1 && count("stopped") == ids.len() - 1).then_some(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn logs_are_complete_ordered_and_streamed() {
+    let p = Platform::start(&[]).await;
+    let script = r#"
+import sys, time
+out = sys.stdout.buffer
+out.write(b"not utf-8: \xff\n"); out.write(b"x" * 20000 + b"\n")
+for i in range(3000): out.write(b"line %d\n" % i)
+out.flush(); time.sleep(1); print("no newline at the end", end="")
+"#;
+    let source = p.source("chatty", &[("app.py", script)]);
+    let id = p.deploy("chatty", &source, json!({})).await;
+
+    // A tail opened halfway through, resumed after a dropped connection.
+    let mut seen: Vec<(i64, String)> = Vec::new();
+    for stop_after in [1000, usize::MAX] {
+        let mut req = p.http.get(p.url(&format!("/api/deployments/{id}/logs/stream?tail=5000")));
+        if let Some((last, _)) = seen.last() {
+            req = req.header("Last-Event-ID", last.to_string());
+        }
+        let mut res = req.send().await.unwrap();
+        let (mut text, mut events) = (String::new(), 0);
+        'stream: while let Some(chunk) = res.chunk().await.unwrap() {
+            text.push_str(std::str::from_utf8(&chunk).unwrap());
+            while let Some(end) = text.find("\n\n") {
+                let event: String = text.drain(..end + 2).collect();
+                let Some(data) = event.lines().find_map(|l| l.strip_prefix("data: ")) else { continue };
+                let row: Value = serde_json::from_str(data).unwrap();
+                seen.push((row["id"].as_i64().unwrap(), row["message"].as_str().unwrap().to_string()));
+                events += 1;
+                if events == stop_after || seen.last().unwrap().1 == "app exited cleanly" {
+                    break 'stream;
+                }
+            }
+        }
+    }
+    assert!(seen.windows(2).all(|w| w[0].0 < w[1].0), "out of order or repeated");
+    let messages: Vec<String> = seen.into_iter().map(|(_, m)| m).collect();
+    assert_eq!(messages, p.logs(&id).await, "the stream and the stored log differ");
+
+    let lines: Vec<&String> = messages.iter().filter(|m| m.starts_with("line ")).collect();
+    assert_eq!(lines.len(), 3000);
+    assert!(lines.iter().enumerate().all(|(i, l)| **l == format!("line {i}")));
+    assert!(messages.contains(&"not utf-8: \u{fffd}".to_string()));
+    assert!(messages.contains(&"no newline at the end".to_string()));
+    let long: Vec<usize> = messages.iter().filter(|m| m.starts_with("xx")).map(|m| m.len()).collect();
+    assert_eq!((long.iter().sum::<usize>(), long.len()), (20000, 3), "a long line is wrapped, not dropped");
+}
+
+#[tokio::test]
+async fn the_api_key_guards_the_api_and_stays_out_of_the_apps() {
+    let p = Platform::start(&["--api-key", "s3cret", "--demo"]).await;
+    // Demo mode: anyone may look, nobody without the key may touch or see variables.
+    let service = until("the example is up", || async {
+        let overview = p.get("/api/overview").await;
+        assert_eq!(overview["can_write"], false);
+        overview["services"].as_array().unwrap().iter().find(|s| !s["serving"].is_null()).cloned()
+    })
+    .await;
+    let env = service["env_id"].as_str().unwrap();
+    for (method, path) in [
+        ("GET", format!("/api/environments/{env}/vars")),
+        ("POST", format!("/api/environments/{env}/rollback")),
+        ("POST", "/api/deployments".to_string()),
+        ("DELETE", format!("/api/apps/{}", service["app_id"].as_str().unwrap())),
+    ] {
+        assert_eq!(p.call(method, &path, None).await.0, 401, "{method} {path}");
+    }
+    let pid = service["serving"]["pid"].as_u64().unwrap();
+    let environ = std::fs::read_to_string(format!("/proc/{pid}/environ")).unwrap();
+    assert!(environ.contains("STRATOS_DEPLOYMENT_ID=") && !environ.contains("s3cret"));
+
+    let locked = Platform::start(&["--api-key", "s3cret"]).await;
+    assert_eq!(locked.call("GET", "/api/overview", None).await.0, 401);
+    assert_eq!(locked.call("GET", "/api/health", None).await.0, 200);
+    let res = locked.http.get(locked.url("/api/overview")).header("X-API-Key", "s3cret").send().await.unwrap();
+    assert_eq!(res.json::<Value>().await.unwrap()["can_write"], true);
+}
+
+#[tokio::test]
+async fn metrics_cover_the_real_app_and_its_traffic() {
+    let p = Platform::start(&[]).await;
+    let hungry = format!("ballast = bytearray(80 * 1024 * 1024)\n{WEB_APP}");
+    let source = p.source("hungry", &[("app.py", hungry.as_str()), ("version", "x")]);
+    // The app is a grandchild of the process Stratos spawns.
+    let dep = p.deploy_live("hungry", &source, json!({ "start_command": "sh -c 'python3 app.py; true'; true" })).await;
+    for _ in 0..20 {
+        p.visit("/run/hungry/prod/").await.unwrap();
+    }
+    let path = format!("/api/environments/{}/metrics?seconds=60", dep["env_id"].as_str().unwrap());
+    let rows = until("traffic has been sampled", || async {
+        let rows = p.get(&path).await.as_array().unwrap().clone();
+        let requests: i64 = rows.iter().map(|r| r["requests"].as_i64().unwrap()).sum();
+        (requests == 20).then_some(rows)
+    })
+    .await;
+    assert!(rows.iter().any(|r| r["mem_mb"].as_f64().unwrap() > 80.0), "{rows:?}");
+    assert!(rows.iter().any(|r| r["p95_ms"].as_f64().is_some_and(|ms| ms > 0.0)), "{rows:?}");
+}

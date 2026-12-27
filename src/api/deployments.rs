@@ -1,17 +1,19 @@
-use crate::deploy::{detect, ports, runner};
-use crate::error::{find_deployment, ApiError, ApiResult};
-use crate::logs::{self, LogEvent};
-use crate::models::{DeployAccepted, DeployRequest, Deployment, DeploymentDetail, LogRow, MetricRow};
+use crate::deploy::{release, runner, submit};
+use crate::error::{find_deployment, find_env, ApiError, ApiResult};
+use crate::gateway;
+use crate::logs;
+use crate::models::{
+    DeployAccepted, DeployRequest, Deployment, DeploymentDetail, Environment, LogRow, MetricRow, Overview, Service, LIVE,
+};
 use crate::state::AppState;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::Json;
-use futures::stream::Stream;
-use futures::StreamExt;
+use futures::stream::{self, Stream};
 use serde_json::json;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
-use tokio_stream::wrappers::BroadcastStream;
 
 #[derive(serde::Deserialize, Default)]
 pub struct ListParams {
@@ -21,136 +23,9 @@ pub struct ListParams {
 }
 
 pub async fn deploy(State(state): State<AppState>, Json(req): Json<DeployRequest>) -> ApiResult<(StatusCode, Json<DeployAccepted>)> {
-    let app_name = req.app.trim();
-    if app_name.is_empty() {
-        return Err(ApiError::bad_request("app name is required"));
-    }
-
-    // Resolve (or auto-create) the app.
-    let app = match sqlx::query_as::<_, crate::models::App>("SELECT * FROM apps WHERE name = ?")
-        .bind(app_name)
-        .fetch_optional(&state.db)
-        .await?
-    {
-        Some(a) => a,
-        None => {
-            let id = uuid::Uuid::new_v4().to_string();
-            let created = chrono::Utc::now().to_rfc3339();
-            sqlx::query("INSERT INTO apps (id, name, description, created_at) VALUES (?, ?, '', ?)")
-                .bind(&id)
-                .bind(app_name)
-                .bind(&created)
-                .execute(&state.db)
-                .await?;
-            crate::models::App { id, name: app_name.to_string(), description: String::new(), created_at: created }
-        }
-    };
-
-    // Resolve (or auto-create) the environment.
-    let env_name = req.env.trim();
-    let env = match sqlx::query_as::<_, crate::models::Environment>(
-        "SELECT * FROM environments WHERE app_id = ? AND name = ?",
-    )
-    .bind(&app.id)
-    .bind(env_name)
-    .fetch_optional(&state.db)
-    .await?
-    {
-        Some(e) => e,
-        None => {
-            let id = uuid::Uuid::new_v4().to_string();
-            let created = chrono::Utc::now().to_rfc3339();
-            sqlx::query("INSERT INTO environments (id, app_id, name, created_at) VALUES (?, ?, ?, ?)")
-                .bind(&id)
-                .bind(&app.id)
-                .bind(env_name)
-                .bind(&created)
-                .execute(&state.db)
-                .await?;
-            crate::models::Environment { id, app_id: app.id.clone(), name: env_name.to_string(), created_at: created }
-        }
-    };
-
-    // Resolve + validate the source directory.
-    let source = std::fs::canonicalize(&req.source_dir)
-        .map_err(|e| ApiError::bad_request(format!("cannot access source_dir {}: {e}", req.source_dir)))?;
-    if source.parent().is_none() || source == std::path::Path::new("/") {
-        return Err(ApiError::bad_request("refusing to deploy from filesystem root"));
-    }
-
-    // Detect build/start commands (explicit overrides win).
-    let detection = detect::detect(&source, req.build_command.as_deref(), req.start_command.as_deref())
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
-
-    // Resolve the deployment driver: request wins, then server default.
-    let driver = req.driver.unwrap_or_else(|| state.cfg.default_driver.clone());
-    if driver != "process" && driver != "docker" {
-        return Err(ApiError::bad_request(format!(
-            "unknown driver '{driver}' (expected \"process\" or \"docker\")"
-        )));
-    }
-
-    // Deployment automation: replacing a live deployment in the same env stops the old one.
-    let live = sqlx::query_as::<_, Deployment>(
-        "SELECT * FROM deployments WHERE env_id = ? AND status IN \
-         ('queued','building','starting','running','unhealthy') ORDER BY created_at",
-    )
-    .bind(&env.id)
-    .fetch_all(&state.db)
-    .await?;
-    for old in &live {
-        logs::system(&state, &old.id, &format!("superseded by new deployment into env '{env_name}'; stopping")).await;
-        ports::stop(&state, &old.id).await;
-    }
-
-    let dep = Deployment {
-        id: uuid::Uuid::new_v4().to_string(),
-        app_id: app.id,
-        env_id: env.id,
-        status: "queued".into(),
-        driver: driver.clone(),
-        source_dir: source.to_string_lossy().into_owned(),
-        build_command: detection.build_command,
-        start_command: Some(detection.start_command),
-        port: None,
-        pid: None,
-        container_id: None,
-        restarts: 0,
-        created_at: chrono::Utc::now().to_rfc3339(),
-        started_at: None,
-    };
-    sqlx::query(
-        "INSERT INTO deployments (id, app_id, env_id, status, driver, source_dir, build_command, start_command, created_at) \
-         VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?)",
-    )
-    .bind(&dep.id)
-    .bind(&dep.app_id)
-    .bind(&dep.env_id)
-    .bind(&dep.driver)
-    .bind(&dep.source_dir)
-    .bind(&dep.build_command)
-    .bind(&dep.start_command)
-    .bind(&dep.created_at)
-    .execute(&state.db)
-    .await?;
-
-    logs::system(
-        &state,
-        &dep.id,
-        &format!("queued {} deployment of '{}' ({}) into env '{}'", driver, app.name, detection.kind, env.name),
-    )
-    .await;
-
-    let build_cmd = dep.build_command.clone();
-    runner::kick_off(state, dep.clone(), build_cmd);
-
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(DeployAccepted {
-            deployment: dep,
-            message: format!("deployment queued; watch with GET /api/deployments or 'stratos status'"),
-        }),
-    ))
+    let deployment = submit::deploy(&state, req).await?;
+    let message = "deployment queued; watch with GET /api/deployments or 'stratos status'".into();
+    Ok((StatusCode::ACCEPTED, Json(DeployAccepted { deployment, message })))
 }
 
 pub async fn list_deployments(
@@ -208,6 +83,7 @@ pub async fn get_deployment(State(state): State<AppState>, Path(id): Path<String
         .map(|p| format!("http://127.0.0.1:{p}"));
 
     Ok(Json(DeploymentDetail {
+        address: gateway::address(&app_name, &env_name, &state.cfg.domain),
         deployment: dep,
         app_name,
         env_name,
@@ -222,56 +98,38 @@ pub async fn stop_deployment(State(state): State<AppState>, Path(id): Path<Strin
         return Err(ApiError::bad_request(format!("deployment {id} is not running (status: {})", dep.status)));
     }
     logs::system(&state, &id, "stop requested via API").await;
-    let stopped = ports::stop(&state, &id).await;
+    let stopped = runner::stop(&state, &id).await;
     Ok(Json(json!({ "id": id, "stop_signalled": true, "supervisor_removed": stopped })))
 }
 
 /// Restart a stopped/crashed/failed deployment from its recorded config.
 pub async fn start_deployment(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<serde_json::Value>> {
-    let dep = find_deployment(&state, &id).await?;
-    if dep.is_live() {
-        return Err(ApiError::bad_request("deployment is already live"));
-    }
-    if dep.start_command.is_none() {
-        return Err(ApiError::bad_request("deployment has no start command recorded"));
-    }
+    let dep = submit::relaunch(&state, &id).await?;
+    Ok(Json(json!({ "id": dep.id, "restarted_from": id, "status": dep.status })))
+}
 
-    // Fresh row = fresh lifecycle; keeps history of the old one intact.
-    let new_id = uuid::Uuid::new_v4().to_string();
-    let now = chrono::Utc::now().to_rfc3339();
-    sqlx::query(
-        "INSERT INTO deployments (id, app_id, env_id, status, driver, source_dir, build_command, start_command, created_at) \
-         VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?)",
-    )
-    .bind(&new_id)
-    .bind(&dep.app_id)
-    .bind(&dep.env_id)
-    .bind(&dep.driver)
-    .bind(&dep.source_dir)
-    .bind(&dep.build_command)
-    .bind(&dep.start_command)
-    .bind(&now)
-    .execute(&state.db)
-    .await?;
-
-    let fresh = find_deployment(&state, &new_id).await?;
-    logs::system(&state, &new_id, &format!("restarted from deployment {id}")).await;
-    let build_cmd = fresh.build_command.clone();
-    runner::kick_off(state, fresh, build_cmd);
-
-    Ok(Json(json!({ "id": new_id, "restarted_from": id, "status": "queued" })))
+/// Switch an environment back to its previous release, without rebuilding.
+pub async fn rollback(State(state): State<AppState>, Path(env_id): Path<String>) -> ApiResult<(StatusCode, Json<Deployment>)> {
+    let env = find_env(&state, &env_id).await?;
+    Ok((StatusCode::ACCEPTED, Json(submit::rollback(&state, &env).await?)))
 }
 
 pub async fn delete_deployment(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<StatusCode> {
     let dep = find_deployment(&state, &id).await?;
-    if dep.is_live() {
-        ports::stop(&state, &id).await;
-    }
-    // Docker driver: also remove the container and image (best-effort).
-    if dep.driver == "docker" {
-        crate::deploy::docker::force_remove(&dep).await;
-    }
+    runner::stop(&state, &id).await;
+
+    // Under the lock, so no rollback picks the release while it is being deleted.
+    let _admission = state.admission.lock().await;
     sqlx::query("DELETE FROM deployments WHERE id = ?").bind(&dep.id).execute(&state.db).await?;
+    if let Some(release_id) = &dep.release_id {
+        let users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM deployments WHERE release_id = ?")
+            .bind(release_id)
+            .fetch_one(&state.db)
+            .await?;
+        if users == 0 {
+            release::discard(&state, release_id, &dep.driver).await;
+        }
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -319,47 +177,58 @@ pub async fn get_logs(
     Ok(Json(rows.into_iter().rev().collect()))
 }
 
-/// Server-sent events: live log tail for one deployment.
+#[derive(serde::Deserialize, Default)]
+pub struct TailParams {
+    /// Lines of history to send first
+    pub tail: Option<i64>,
+}
+
+/// Server-sent events: live log tail for one deployment. Event ids are log ids,
+/// so a reconnecting client (`Last-Event-ID`) resumes exactly where it left off.
 pub async fn stream_logs(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(p): Query<TailParams>,
+    headers: HeaderMap,
 ) -> ApiResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
     find_deployment(&state, &id).await?;
+    let tail = state.logs.tail(&id); // before reading history, so nothing falls in between
 
-    // Replay recent history, then follow live.
-    let history = sqlx::query_as::<_, LogRow>(
-        "SELECT * FROM logs WHERE deployment_id = ? ORDER BY id DESC LIMIT 50",
-    )
-    .bind(&id)
-    .fetch_all(&state.db)
-    .await?
-    .into_iter()
-    .rev();
+    let resume_after = headers.get("last-event-id").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<i64>().ok());
+    let last_id = match resume_after {
+        Some(id) => id,
+        // The id just before the last `tail` lines.
+        None => sqlx::query_scalar("SELECT id FROM logs WHERE deployment_id = ? ORDER BY id DESC LIMIT 1 OFFSET ?")
+            .bind(&id)
+            .bind(p.tail.unwrap_or(50).clamp(0, 5000))
+            .fetch_optional(&state.db)
+            .await?
+            .unwrap_or(0),
+    };
 
-    let rx = state.log_tx.subscribe();
-    let history_events = futures::stream::iter(history.map(|row| {
-        Ok(Event::default().data(serde_json::to_string(&LogEvent {
-            deployment_id: row.deployment_id,
-            stream: row.stream,
-            message: row.message,
-            ts: row.ts,
-        }).unwrap()))
-    }));
-
-    let live = BroadcastStream::new(rx).filter_map(move |res| {
-        let id = id.clone();
-        async move {
-            match res {
-                Ok(ev) if ev.deployment_id == id => Some(Ok(Event::default().data(serde_json::to_string(&ev).unwrap()))),
-                Ok(_) => None, // other deployment's log
-                Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(n)) => {
-                    Some(Ok(Event::default().data(format!(r#"{{"stream":"system","message":"...{n} lines skipped..."}}"#))))
+    let start = (state, id, tail, last_id, VecDeque::<LogRow>::new());
+    let stream = stream::unfold(start, |(state, id, mut tail, mut last_id, mut ready)| async move {
+        while ready.is_empty() {
+            let rows: Vec<LogRow> =
+                sqlx::query_as("SELECT * FROM logs WHERE deployment_id = ? AND id > ? ORDER BY id LIMIT 500")
+                    .bind(&id)
+                    .bind(last_id)
+                    .fetch_all(&state.db)
+                    .await
+                    .ok()?;
+            ready = rows.into();
+            if ready.is_empty() {
+                tokio::select! {
+                    _ = tail.changed() => {}
+                    _ = state.shutdown.cancelled() => return None,
                 }
             }
         }
+        let row = ready.pop_front()?;
+        last_id = row.id;
+        let event = Event::default().id(row.id.to_string()).json_data(&row).expect("log rows serialize to JSON");
+        Some((Ok(event), (state, id, tail, last_id, ready)))
     });
-
-    let stream = history_events.chain(live);
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
@@ -385,9 +254,106 @@ pub async fn get_metrics(
     Ok(Json(rows.into_iter().rev().collect()))
 }
 
+#[derive(serde::Deserialize, Default)]
+pub struct WindowParams {
+    /// How far back to look
+    pub seconds: Option<i64>,
+}
+
+/// An environment's metrics across all its deployments, averaged down to at
+/// most 180 points, so a chart of a whole day stays small.
+pub async fn env_metrics(
+    State(state): State<AppState>,
+    Path(env_id): Path<String>,
+    Query(p): Query<WindowParams>,
+) -> ApiResult<Json<Vec<MetricRow>>> {
+    let env = find_env(&state, &env_id).await?;
+    let window = p.seconds.unwrap_or(900).clamp(60, 86_400);
+    let bucket = (window / 180).max(5);
+    let since = (chrono::Utc::now() - chrono::Duration::seconds(window)).to_rfc3339();
+    // While one deployment replaces another there are two samples for a moment: usage
+    // is averaged and traffic summed, and the newest one names the deployment.
+    let rows = sqlx::query_as::<_, MetricRow>(
+        "SELECT MAX(m.id) AS id, m.deployment_id, AVG(cpu_percent) AS cpu_percent, AVG(mem_mb) AS mem_mb, \
+         SUM(requests) AS requests, SUM(errors) AS errors, MAX(p95_ms) AS p95_ms, m.ts AS ts \
+         FROM metrics m JOIN deployments d ON d.id = m.deployment_id \
+         WHERE d.env_id = ?1 AND m.ts >= ?2 GROUP BY CAST(strftime('%s', m.ts) AS INTEGER) / ?3 ORDER BY id",
+    )
+    .bind(&env.id)
+    .bind(since)
+    .bind(bucket)
+    .fetch_all(&state.db)
+    .await?;
+    Ok(Json(rows))
+}
+
+/// Everything the dashboard's first screen needs, in one response.
+pub async fn overview(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Overview>> {
+    #[derive(sqlx::FromRow)]
+    struct EnvRow {
+        #[sqlx(flatten)]
+        env: Environment,
+        app_name: String,
+    }
+    let envs = sqlx::query_as::<_, EnvRow>(
+        "SELECT e.*, a.name AS app_name FROM environments e JOIN apps a ON a.id = e.app_id ORDER BY a.name, e.name",
+    )
+    .fetch_all(&state.db);
+    let latest = sqlx::query_as::<_, Deployment>(
+        "SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY env_id ORDER BY created_at DESC) AS nth \
+         FROM deployments) WHERE nth = 1",
+    )
+    .fetch_all(&state.db);
+    let serving = sqlx::query_as::<_, Deployment>(
+        "SELECT * FROM deployments WHERE status IN ('running','unhealthy','starting')",
+    )
+    .fetch_all(&state.db);
+    let since = (chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
+    let metrics = sqlx::query_as::<_, MetricRow>(
+        "SELECT * FROM metrics WHERE ts >= ? AND id >= (SELECT COALESCE(MAX(id), 0) FROM metrics WHERE ts < ?) ORDER BY id",
+    )
+    .bind(&since)
+    .bind(&since)
+    .fetch_all(&state.db);
+    let (envs, latest, serving, metrics) = tokio::try_join!(envs, latest, serving, metrics)?;
+
+    let mut latest: HashMap<String, Deployment> = latest.into_iter().map(|d| (d.env_id.clone(), d)).collect();
+    let mut serving: HashMap<String, Deployment> = serving
+        .into_iter()
+        .filter(|d| state.gateway.serving(&d.env_id).as_ref() == Some(&d.id))
+        .map(|d| (d.env_id.clone(), d))
+        .collect();
+    let mut samples: HashMap<String, Vec<MetricRow>> = HashMap::new();
+    for m in metrics {
+        samples.entry(m.deployment_id.clone()).or_default().push(m);
+    }
+
+    let services = envs
+        .into_iter()
+        .map(|EnvRow { env, app_name }| {
+            let serving = serving.remove(&env.id);
+            Service {
+                address: gateway::address(&app_name, &env.name, &state.cfg.domain),
+                metrics: serving.as_ref().and_then(|d| samples.remove(&d.id)).unwrap_or_default(),
+                latest: latest.remove(&env.id),
+                serving,
+                env_id: env.id,
+                env_name: env.name,
+                app_id: env.app_id,
+                app_name,
+            }
+        })
+        .collect();
+    Ok(Json(Overview {
+        platform: health(State(state.clone())).await.0,
+        can_write: super::has_key(&state, &headers),
+        services,
+    }))
+}
+
 pub async fn health(State(state): State<AppState>) -> Json<crate::models::Health> {
     let active = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM deployments WHERE status IN ('queued','building','starting','running','unhealthy')",
+        &format!("SELECT COUNT(*) FROM deployments WHERE status IN {LIVE}"),
     )
     .fetch_one(&state.db)
     .await
@@ -403,5 +369,8 @@ pub async fn health(State(state): State<AppState>) -> Json<crate::models::Health
         uptime_seconds: (chrono::Utc::now() - state.started_at).num_seconds(),
         active_deployments: active,
         total_apps: apps,
+        auth_required: state.cfg.api_key.is_some(),
+        demo: state.cfg.demo,
+        domain: state.cfg.domain.clone(),
     })
 }

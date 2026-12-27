@@ -2,14 +2,10 @@ use crate::config::Config;
 use anyhow::Context;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::SqlitePool;
-use std::str::FromStr;
 
 pub async fn connect(cfg: &Config) -> anyhow::Result<SqlitePool> {
-    if let Some(parent) = cfg.db_path.parent() {
-        std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    }
-
-    let opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", cfg.db_path.display()))?
+    let opts = SqliteConnectOptions::new()
+        .filename(&cfg.db_path)
         .create_if_missing(true)
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Normal)

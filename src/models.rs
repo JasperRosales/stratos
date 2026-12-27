@@ -34,7 +34,18 @@ pub struct Deployment {
     pub restarts: i64,
     pub created_at: String,
     pub started_at: Option<String>,
+    /// Deployment whose build produced the artifact this one runs
+    pub release_id: Option<String>,
+    /// Snapshot the app runs from (None: docker image, or running in source_dir)
+    pub release_dir: Option<String>,
+    /// The artifact exists, so this can be relaunched without rebuilding
+    pub built: bool,
+    /// Build and run directly in source_dir instead of a snapshot
+    pub in_place: bool,
 }
+
+/// SQL list of the statuses for which `Deployment::is_live` is true.
+pub const LIVE: &str = "('queued','building','starting','running','unhealthy')";
 
 impl Deployment {
     pub fn is_live(&self) -> bool {
@@ -42,11 +53,6 @@ impl Deployment {
             self.status.as_str(),
             "queued" | "building" | "starting" | "running" | "unhealthy"
         )
-    }
-
-    #[allow(dead_code)]
-    pub fn is_terminal(&self) -> bool {
-        !self.is_live()
     }
 }
 
@@ -65,6 +71,12 @@ pub struct MetricRow {
     pub deployment_id: String,
     pub cpu_percent: f64,
     pub mem_mb: f64,
+    /// Requests proxied by the gateway during the sample
+    pub requests: i64,
+    /// ... of which answered with a 5xx
+    pub errors: i64,
+    /// 95th percentile time to response headers; None without traffic
+    pub p95_ms: Option<f64>,
     pub ts: String,
 }
 
@@ -105,6 +117,9 @@ pub struct DeployRequest {
     pub start_command: Option<String>,
     /// Deployment driver: "process" (default) or "docker"
     pub driver: Option<String>,
+    /// Build and run in source_dir itself rather than an immutable snapshot
+    #[serde(default)]
+    pub in_place: bool,
 }
 
 fn default_env() -> String {
@@ -126,9 +141,10 @@ pub struct AppDetail {
     pub environments: Vec<EnvSummary>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, FromRow)]
 pub struct EnvSummary {
     #[serde(flatten)]
+    #[sqlx(flatten)]
     pub env: Environment,
     pub active_deployments: i64,
 }
@@ -146,7 +162,43 @@ pub struct DeploymentDetail {
     pub app_name: String,
     pub env_name: String,
     pub latest_metrics: Option<MetricRow>,
+    /// Direct address of this one deployment; changes on every deploy
     pub url: Option<String>,
+    pub address: Address,
+}
+
+/// Where the gateway serves an environment. Stable across deployments.
+#[derive(Debug, Serialize)]
+pub struct Address {
+    /// Hostname, relative to the port Stratos listens on
+    pub host: String,
+    /// Path on the Stratos server itself
+    pub path: String,
+}
+
+/// Everything the dashboard's first screen needs, in one response.
+#[derive(Debug, Serialize)]
+pub struct Overview {
+    pub platform: Health,
+    /// False for keyless visitors of a demo instance
+    pub can_write: bool,
+    pub services: Vec<Service>,
+}
+
+/// One environment of one app.
+#[derive(Debug, Serialize)]
+pub struct Service {
+    pub env_id: String,
+    pub env_name: String,
+    pub app_id: String,
+    pub app_name: String,
+    pub address: Address,
+    /// Deployment receiving traffic, if any
+    pub serving: Option<Deployment>,
+    /// Newest deployment, which may still be building or have failed
+    pub latest: Option<Deployment>,
+    /// Last five minutes of the serving deployment, oldest first
+    pub metrics: Vec<MetricRow>,
 }
 
 #[derive(Debug, Serialize)]
@@ -156,6 +208,12 @@ pub struct Health {
     pub uptime_seconds: i64,
     pub active_deployments: i64,
     pub total_apps: i64,
+    /// An X-API-Key is needed to change anything
+    pub auth_required: bool,
+    /// Reading is open to everyone (`--demo`)
+    pub demo: bool,
+    /// Suffix of the hostnames apps are served at
+    pub domain: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -167,10 +225,29 @@ pub struct VarOut {
     pub value: String,
 }
 
+/// App and environment names appear in hostnames, paths and URLs.
+pub fn valid_name(name: &str, max: usize) -> bool {
+    (1..=max).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Hide a secret, leaving its last two characters as a hint when it is long
+/// enough that they give nothing away.
 pub fn mask(v: &str) -> String {
-    if v.len() <= 2 {
-        "••••".into()
-    } else {
-        format!("••••{}", &v[v.len() - 2..])
+    match v.char_indices().rev().nth(1) {
+        Some((tail, _)) if v.chars().count() >= 8 => format!("••••{}", &v[tail..]),
+        _ => "••••".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mask;
+
+    #[test]
+    fn masks_without_splitting_characters() {
+        assert_eq!(mask("supersecret"), "••••et");
+        assert_eq!(mask("pässwörd→é"), "••••→é");
+        assert_eq!(mask("short"), "••••");
+        assert_eq!(mask(""), "••••");
     }
 }
