@@ -9,6 +9,7 @@ use crate::logs;
 use crate::models::Deployment;
 use crate::state::AppState;
 use anyhow::{bail, Context, Result};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
@@ -70,7 +71,7 @@ pub fn dockerfile_for(dir: &Path) -> Result<Option<String>> {
              {build_line}\
              CMD {cmd_json}\n",
             // Build tools are usually dev dependencies: install them, then drop them again.
-            install = if has_build { "npm install" } else { "npm install --omit=dev" },
+            install = if has_build { "npm install --include=dev" } else { "npm install --omit=dev" },
             build_line = if has_build { "RUN npm run build && npm prune --omit=dev\n" } else { "" },
         );
         return Ok(Some(df));
@@ -138,7 +139,16 @@ pub async fn build(
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<Ran> {
-    let dockerfile = dockerfile_for(dir)?;
+    let mut dockerfile = dockerfile_for(dir)?;
+    let vars: Vec<(String, String)> = sqlx::query_as("SELECT key, value FROM env_vars WHERE env_id = ? ORDER BY key")
+        .bind(&dep.env_id)
+        .fetch_all(&state.db)
+        .await?;
+    if let Some(content) = &mut dockerfile {
+        // The build sees only the arguments it declares.
+        let args: String = vars.iter().map(|(name, _)| format!("ARG {name}\n")).collect();
+        content.insert_str(content.find('\n').map_or(0, |end| end + 1), &args);
+    }
     let tag = image_tag(&dep.id);
     let origin = if dockerfile.is_some() { "generated Dockerfile" } else { "Dockerfile from source" };
     logs::system(state, &dep.id, &format!("building image {tag} ({origin})")).await;
@@ -157,6 +167,10 @@ pub async fn build(
         }
         cmd.arg("-f").arg(file);
         _scratch = Some(scratch);
+    }
+    for (name, value) in &vars {
+        // Without a value, docker takes it from its own environment: it doesn't show in the list of processes.
+        cmd.args(["--build-arg", name]).env(name, value);
     }
     cmd.arg(dir).stdin(Stdio::null());
     Ok(process::run(state, &dep.id, cmd, timeout, cancel).await?)
@@ -183,11 +197,18 @@ impl Drop for Scratch {
 /// policy (the Stratos supervisor owns restarts). The app listens on the same port
 /// number inside the container as outside. Returns the container id.
 async fn run_container(
+    state: &AppState,
     dep: &Deployment,
     tag: &str,
     port: u16,
     vars: &[(String, String)],
 ) -> Result<String> {
+    let storage = state.cfg.storage_dir(&dep.env_id);
+    super::release::create_private(&state.cfg.data_dir.join("storage")).await?;
+    super::release::create_private(&storage).await?;
+    // Nobody else gets past the directory above, and the container may use any user id.
+    tokio::fs::set_permissions(&storage, std::fs::Permissions::from_mode(0o777)).await?;
+
     let mut cmd = Command::new("docker");
     cmd.args([
         "run",
@@ -200,6 +221,14 @@ async fn run_container(
         &format!("127.0.0.1:{port}:{port}"),
         "-e",
         &format!("STRATOS_DEPLOYMENT_ID={}", dep.id),
+        "-v",
+        &format!("{}:/data", storage.display()),
+        "-e",
+        "DATA_DIR=/data",
+        "--memory",
+        &state.cfg.app_memory.to_string(),
+        "--memory-swap", // the same: no swap on top
+        &state.cfg.app_memory.to_string(),
     ]);
     for (k, v) in vars {
         cmd.args(["-e", &format!("{k}={v}")]);
@@ -229,7 +258,7 @@ impl Container {
         let name = container_name(&dep.id);
         remove_container(&name).await; // left over from a previous attempt
 
-        let id = run_container(dep, &image_tag(release_id(dep)), port, &vars).await?;
+        let id = run_container(state, dep, &image_tag(release_id(dep)), port, &vars).await?;
 
         let mut follow = Command::new("docker");
         follow.args(["logs", "--follow", "--tail", "all", &id]).stdin(Stdio::null());
@@ -265,6 +294,17 @@ impl Container {
         let _ = Command::new("docker").args(["stop", "-t", &grace, &self.name]).output().await;
         self.reap().await;
     }
+}
+
+/// Did the kernel kill the app for going over its memory limit?
+pub async fn ran_out_of_memory(name: &str) -> bool {
+    let inspect = Command::new("docker").args(["inspect", "-f", "{{.State.OOMKilled}}", name]).output().await;
+    inspect.is_ok_and(|out| out.stdout.starts_with(b"true"))
+}
+
+/// Kill the app; the supervisor notices that the container has exited.
+pub async fn kill_container(name: &str) {
+    let _ = Command::new("docker").args(["kill", name]).output().await;
 }
 
 /// `docker rm -f` (idempotent; errors ignored).

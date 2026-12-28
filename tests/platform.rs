@@ -4,10 +4,11 @@
 //! No network: git is told to look for `https://github.com/<repo>` in a local folder.
 
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Answers every request with the contents of `version`, after `delay` seconds.
@@ -54,6 +55,13 @@ impl Platform {
         p
     }
 
+    /// Sends this key with every request.
+    fn with_key(mut self, key: &str) -> Self {
+        let headers = [("X-API-Key".parse().unwrap(), key.parse().unwrap())].into_iter().collect();
+        self.http = reqwest::Client::builder().default_headers(headers).build().unwrap();
+        self
+    }
+
     async fn ready(&mut self) {
         until("the server is up", || async { self.http.get(self.url("/api/health")).send().await.is_ok().then_some(()) }).await;
     }
@@ -61,6 +69,10 @@ impl Platform {
     /// SIGTERM, wait for the exit, start again on the same data.
     async fn restart(&mut self) {
         self.terminate().await;
+        self.restart_after_exit().await;
+    }
+
+    async fn restart_after_exit(&mut self) {
         self.child = spawn(self.port, &self.dir, &self.args);
         self.ready().await;
     }
@@ -210,6 +222,52 @@ async fn until<T, F: std::future::Future<Output = Option<T>>>(what: &str, mut ch
         assert!(Instant::now() < deadline, "timed out waiting until {what}");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// Just enough of GitHub's API to keep gists. Returns its address, and the gists by id.
+async fn fake_github(token: &'static str) -> (String, Arc<Mutex<BTreeMap<String, Value>>>) {
+    use axum::extract::{Path, State};
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::{routing::get, Json, Router};
+    type Gists = Arc<Mutex<BTreeMap<String, Value>>>;
+    let gists = Gists::default();
+
+    let list = |State(gists): State<Gists>| async move {
+        // As GitHub does, without the contents.
+        let mut all: Vec<Value> = gists.lock().unwrap().values().cloned().collect();
+        for file in all.iter_mut().flat_map(|gist| gist["files"].as_object_mut().unwrap().values_mut()) {
+            file.as_object_mut().unwrap().remove("content");
+        }
+        Json(all)
+    };
+    let create = |State(gists): State<Gists>, Json(mut gist): Json<Value>| async move {
+        assert_eq!(gist["public"], false);
+        let id = format!("gist{}", gists.lock().unwrap().len());
+        gist["id"] = json!(id);
+        gists.lock().unwrap().insert(id, gist.clone());
+        (StatusCode::CREATED, Json(gist))
+    };
+    let read = |State(gists): State<Gists>, Path(id): Path<String>| async move {
+        gists.lock().unwrap().get(&id).cloned().map(Json).ok_or(StatusCode::NOT_FOUND)
+    };
+    let write = |State(gists): State<Gists>, Path(id): Path<String>, Json(change): Json<Value>| async move {
+        let mut gists = gists.lock().unwrap();
+        let gist = gists.get_mut(&id).ok_or(StatusCode::NOT_FOUND)?;
+        gist["files"] = change["files"].clone();
+        Ok::<_, StatusCode>(Json(gist.clone()))
+    };
+    let app = Router::new()
+        .route("/gists", get(list).post(create))
+        .route("/gists/{id}", get(read).patch(write))
+        .layer(axum::middleware::from_fn(move |headers: HeaderMap, req, next: axum::middleware::Next| async move {
+            let known = headers["authorization"] == format!("Bearer {token}") && headers.contains_key("user-agent");
+            if known { Ok(next.run(req).await) } else { Err(StatusCode::UNAUTHORIZED) }
+        }))
+        .with_state(gists.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, gists)
 }
 
 fn port_open(port: u16) -> bool {
@@ -449,7 +507,7 @@ async fn concurrent_deploys_get_their_own_ports() {
 
 #[tokio::test]
 async fn builds_take_turns_and_let_the_apps_go_first() {
-    let p = Platform::start(&["--max-builds", "1"]).await;
+    let p = Platform::start(&["--max-builds", "1", "--no-sandbox"]).await;
     let source = p.web_app("x");
     let busy = p.dir.join("busy"); // mkdir fails if another build is in there
     let build = format!("mkdir {0} && sleep 0.3 && rmdir {0} && nice > build-nice", busy.display());
@@ -691,4 +749,211 @@ async fn browsers_get_the_dashboard_and_other_clients_the_index() {
         let again = p.http.get(p.url(asset)).header("If-None-Match", &first.headers()["etag"]).send().await.unwrap();
         assert_eq!(again.status(), 304);
     }
+}
+
+#[tokio::test]
+async fn variables_reach_the_build() {
+    let p = Platform::start(&[]).await;
+    let source = p.web_app("x");
+    let (_, app) = p.call("POST", "/api/apps", Some(json!({ "name": "web" }))).await;
+    let envs = format!("/api/apps/{}/environments", app["id"].as_str().unwrap());
+    let (_, env) = p.call("POST", &envs, Some(json!({ "name": "prod" }))).await;
+    let vars = format!("/api/environments/{}/vars", env["id"].as_str().unwrap());
+    p.call("PUT", &vars, Some(json!({ "key": "VITE_API_URL", "value": "https://api.example.com" }))).await;
+
+    let build = "printf %s \"$VITE_API_URL\" > version";
+    p.deploy_live("web", &source, json!({ "build_command": build })).await;
+    assert_eq!(p.visit("/run/web/prod/").await.unwrap(), "https://api.example.com");
+}
+
+#[tokio::test]
+async fn apps_are_locked_out_of_everything_that_is_not_theirs() {
+    let p = Platform::start(&[]).await;
+    if p.get("/api/health").await["isolation"] == "none" {
+        eprintln!("skipped: this kernel has no Landlock");
+        return;
+    }
+    let source = p.web_app("victim");
+    let victim = p.deploy_live("victim", &source, json!({})).await;
+    let data = p.dir.join("data");
+    let theirs = data.join("releases").join(victim["id"].as_str().unwrap());
+
+    // Each line is an attempt that must fail, for the build as much as for the app.
+    let attempts = [
+        ("database", format!("cat {}/stratos.db", data.display())),
+        ("listing", format!("ls {}", data.display())),
+        ("release", format!("cat {}/version", theirs.display())),
+        ("overwrite", format!("echo hacked > {}/version", theirs.display())),
+        ("environ", format!("cat /proc/{}/environ", victim["pid"])),
+        ("server", format!("cat /proc/{}/environ", p.child.id())),
+        ("memory", format!("cat /proc/{}/maps", victim["pid"])),
+        ("kill", format!("kill -9 {}", victim["pid"])),
+        ("disk", "sh -c 'mknod disk b 7 0; for d in $(find /dev -type b) disk; do head -c1 $d && exit 0; done; exit 1'".into()),
+        ("system", format!("touch {}/stray", env!("CARGO_MANIFEST_DIR"))),
+    ];
+    let attack: String = attempts
+        .iter()
+        .map(|(name, command)| format!("if {command} >/dev/null 2>&1; then echo {name}: allowed; else echo {name}: denied; fi\n"))
+        .collect();
+    // And what an app may expect to work.
+    let normal = "set -e; echo a > here; echo b > ~/cache; echo c >> $DATA_DIR/kept; f=$(mktemp); echo d > $f; mv $f moved; \
+                  python3 -c 'import tempfile, subprocess; tempfile.TemporaryFile(); subprocess.run([\"true\"], check=True)'; \
+                  echo e > /dev/stderr; echo f > /dev/null; sleep 9 & kill $!; echo normal: fine\n";
+    let script = format!("{attack}({normal})\n");
+    let more = json!({ "build_command": script, "start_command": format!("{script}exec python3 app.py") });
+    let dep = p.deploy_live("attacker", &source, more.clone()).await;
+    let logs = p.logs(dep["id"].as_str().unwrap()).await;
+    for (name, _) in &attempts {
+        let results: Vec<_> = logs.iter().filter(|l| l.starts_with(&format!("{name}: "))).collect();
+        assert_eq!(results, [&format!("{name}: denied"), &format!("{name}: denied")], "{logs:#?}");
+    }
+    assert_eq!(logs.iter().filter(|l| *l == "normal: fine").count(), 2, "{logs:#?}");
+    assert_eq!(p.visit("/run/victim/prod/").await.unwrap(), "victim");
+
+    // Files in DATA_DIR are there after the next deploy, and gone with the app.
+    p.deploy_live("attacker", &source, more).await;
+    let kept = data.join("storage").join(dep["env_id"].as_str().unwrap()).join("kept");
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "c\n".repeat(4));
+    p.call("DELETE", &format!("/api/apps/{}", dep["app_id"].as_str().unwrap()), None).await;
+    assert!(!kept.exists());
+
+    // A folder in the repository can be a link to anywhere.
+    std::os::unix::fs::symlink(&data, p.repo("web").join("sneaky")).unwrap();
+    p.web_app("x");
+    let id = p.deploy("sneaky", &source, json!({ "subdir": "sneaky" })).await;
+    p.wait(&id, &["failed"]).await;
+    assert!(p.logs(&id).await.iter().any(|l| l.contains("leads out of the repository")));
+}
+
+#[tokio::test]
+async fn a_frozen_app_is_restarted_and_a_slow_one_is_not() {
+    let p = Arc::new(Platform::start(&["--response-timeout", "2"]).await);
+    let source = p.web_app("alive");
+    let dep = p.deploy_live("web", &source, json!({})).await;
+    let slow = p.deploy_live("slow", &source, json!({ "start_command": "DELAY=3 exec python3 app.py" })).await;
+
+    // Frozen: the kernel still accepts connections for it.
+    unsafe { libc::kill(dep["pid"].as_i64().unwrap() as i32, libc::SIGSTOP) };
+    assert!(port_open(dep["port"].as_u64().unwrap() as u16));
+    let (frozen, slow_answer) = tokio::join!(p.visit("/run/web/prod/"), p.visit("/run/slow/prod/"));
+    assert!(frozen.unwrap_err().starts_with("504") && slow_answer.unwrap_err().starts_with("504"));
+
+    until("the app is back", || async { p.visit("/run/web/prod/").await.ok().filter(|body| body == "alive") }).await;
+    let logs = p.logs(dep["id"].as_str().unwrap()).await;
+    assert!(logs.iter().any(|l| l == "the app has not reacted for 2s; restarting it"), "{logs:#?}");
+    // It took too long for that one request, but reacts to others.
+    let slow = p.get(&format!("/api/deployments/{}", slow["id"].as_str().unwrap())).await;
+    assert_eq!((&slow["status"], &slow["restarts"]), (&json!("running"), &json!(0)));
+}
+
+#[tokio::test]
+async fn slow_uploads_and_downloads_are_not_cut_off() {
+    let app = r#"
+import http.server, os, time
+class H(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        self.send_response(200); self.end_headers()
+        for i in range(4): self.wfile.write(b"%d " % len(body)); self.wfile.flush(); time.sleep(0.5)
+http.server.ThreadingHTTPServer(("127.0.0.1", int(os.environ["PORT"])), H).serve_forever()
+"#;
+    let p = Platform::start(&["--response-timeout", "1"]).await;
+    let source = p.source("slow", &[("app.py", app)]);
+    p.deploy_live("web", &source, json!({})).await;
+    let pieces = futures::stream::unfold(0, |sent| async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        (sent < 4).then(|| (Ok::<_, std::io::Error>(vec![b'x'; 10]), sent + 1))
+    });
+    let req = p.http.post(p.url("/run/web/prod/")).header("Content-Length", 40).body(reqwest::Body::wrap_stream(pieces));
+    let res = req.send().await.unwrap();
+    assert_eq!((res.status().as_u16(), res.text().await.unwrap()), (200, "40 ".repeat(4)));
+}
+
+#[tokio::test]
+async fn an_app_over_its_memory_limit_is_restarted() {
+    let p = Platform::start(&["--app-memory", "100"]).await;
+    let greedy = format!("import os\nif not os.path.exists('once'): open('once', 'w'); ballast = b'x' * (150 << 20)\n{WEB_APP}");
+    let source = p.source("greedy", &[("app.py", greedy.as_str()), ("version", "x")]);
+    let dep = p.deploy_live("greedy", &source, json!({})).await;
+    let id = dep["id"].as_str().unwrap();
+    until("it has been restarted", || async {
+        let now = p.get(&format!("/api/deployments/{id}")).await;
+        (now["restarts"] == 1 && now["status"] == "running").then_some(())
+    })
+    .await;
+    let logs = p.logs(id).await;
+    assert!(logs.iter().any(|l| l.contains("of memory; the limit is 100 MB; restarting it")), "{logs:#?}");
+}
+
+#[tokio::test]
+async fn a_full_disk_costs_old_releases_first() {
+    // No disk has this much room, so it always counts as full.
+    let p = Platform::start(&["--min-free-disk", "1000000000", "--keep-releases", "9"]).await;
+    let source = p.web_app("one");
+    let first = p.deploy_live("web", &source, json!({ "build_command": "true" })).await;
+    for version in ["two", "three"] {
+        p.web_app(version);
+        p.deploy_live("web", &source, json!({ "build_command": "true" })).await;
+        until("the previous one has stopped", || async {
+            let all = p.get("/api/deployments?app=web").await;
+            (all.as_array().unwrap().iter().filter(|d| d["status"] != "stopped").count() == 1).then_some(())
+        })
+        .await;
+    }
+    let release = p.dir.join("data/releases").join(first["id"].as_str().unwrap());
+    assert!(!release.exists(), "the third build should have made room");
+
+    // Rolling back still works, all the way; it takes a build.
+    let rollback = format!("/api/environments/{}/rollback", first["env_id"].as_str().unwrap());
+    for expected in ["two", "one"] {
+        let (status, dep) = p.call("POST", &rollback, None).await;
+        assert_eq!(status, 202, "{dep}");
+        p.wait(dep["id"].as_str().unwrap(), &["running"]).await;
+        assert_eq!(p.visit("/run/web/prod/").await.unwrap(), expected);
+    }
+    assert_eq!(p.call("POST", &rollback, None).await.0, 400);
+}
+
+#[tokio::test]
+async fn an_empty_server_is_restored_from_the_backup() {
+    let (github, gists) = fake_github("gh-token").await;
+    let args = ["--api-key", "s3cret", "--github-token", "gh-token", "--github-api", &github];
+    let mut p = Platform::start(&args).await.with_key("s3cret");
+    let source = p.web_app("one");
+    let web = p.deploy_live("web", &source, json!({ "env": "staging" })).await;
+    let paused = p.deploy_live("paused", &source, json!({})).await;
+    p.call("POST", &format!("/api/deployments/{}/stop", paused["id"].as_str().unwrap()), None).await;
+    let vars = format!("/api/environments/{}/vars", web["env_id"].as_str().unwrap());
+    p.call("PUT", &vars, Some(json!({ "key": "GREETING", "value": "hunter2" }))).await;
+    p.web_app("newer, but never deployed");
+    p.terminate().await; // saves what has changed since the last time
+
+    let stored = gists.lock().unwrap().clone();
+    assert_eq!(stored.len(), 1);
+    assert!(!format!("{stored:?}").contains("hunter2") && !format!("{stored:?}").contains("github.com/test"));
+
+    // The host wipes the disk. With another key, the backup can't be read, and must survive that.
+    std::fs::remove_dir_all(p.dir.join("data")).unwrap();
+    p.args[1] = "other".into();
+    p.restart_after_exit().await;
+    let health = until("the backup has been tried", || async {
+        Some(p.get("/api/health").await).filter(|health| !health["backup"]["error"].is_null())
+    })
+    .await;
+    assert!(health["backup"]["error"].as_str().unwrap().contains("another STRATOS_API_KEY"), "{health}");
+    p.terminate().await;
+    assert_eq!(*gists.lock().unwrap(), stored);
+
+    std::fs::remove_dir_all(p.dir.join("data")).unwrap();
+    p.args[1] = "s3cret".into();
+    p.restart_after_exit().await;
+    until("the app is back", || async { p.visit("/run/web/staging/").await.ok() }).await;
+    assert_eq!(p.visit("/run/web/staging/").await.unwrap(), "one", "it should be the commit that was running");
+    let services = p.get("/api/overview").await["services"].clone();
+    let find = |app: &str| services.as_array().unwrap().iter().find(|s| s["app_name"] == app).unwrap().clone();
+    assert_eq!(find("paused")["latest"]["status"], "stopped");
+    let vars = p.get(&format!("/api/environments/{}/vars", find("web")["env_id"].as_str().unwrap())).await;
+    assert_eq!(vars[0]["key"], "GREETING");
+    let pid = find("web")["serving"]["pid"].as_u64().unwrap();
+    assert!(std::fs::read_to_string(format!("/proc/{pid}/environ")).unwrap().contains("GREETING=hunter2"));
 }

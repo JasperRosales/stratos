@@ -75,7 +75,7 @@ pub async fn delete_app(State(state): State<AppState>, Path(id): Path<String>) -
         release::discard(&state, id, driver).await;
     }
     for env_id in &envs {
-        let _ = tokio::fs::remove_dir_all(release::cargo_cache(&state, env_id)).await;
+        release::discard_env(&state, env_id).await;
     }
     Ok(StatusCode::NO_CONTENT)
 }
