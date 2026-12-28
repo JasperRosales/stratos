@@ -37,23 +37,19 @@ and shows you what it is doing.
                           └───────────────────────────────────────────────────┘
 ```
 
-## Live demo
+## Hosting it
 
-[**stratos-wydv.onrender.com**](https://stratos-wydv.onrender.com) runs this repo on Render's free plan.
-
-- Open to everyone: [`GET /api`](https://stratos-wydv.onrender.com/api) (endpoint index) and [`GET /api/health`](https://stratos-wydv.onrender.com/api/health).
-- Everything else needs the `X-API-Key` header, because the API runs build and start commands.
-  Set `STRATOS_DEMO=1` to deploy the example apps on first boot and let visitors browse the
-  dashboard read-only (environment variables stay hidden).
-- Free instances sleep when idle, so the first request can take about a minute. Their disk is
-  wiped on every restart: [set up the backup](#surviving-a-wiped-disk) to keep your apps.
-- Apps deployed there are public at `/run/<app>/<env>/`, without the API key. The Docker driver
-  isn't available on Render.
-
-To host your own: build with `cargo build --release`, start with
+Build with `cargo build --release`, start with
 `./target/release/stratos serve --bind 0.0.0.0 --port $PORT`, point the health check at
 `/api/health`, and set `STRATOS_API_KEY`. The server needs `git`, and whatever your apps are
 built with (Node, Python, Rust or Docker).
+
+- Everything but `GET /api` and `GET /api/health` needs the `X-API-Key` header, because the API runs
+  build and start commands. The apps themselves are public, without the key.
+- For a public showcase, set `STRATOS_DEMO=1`: it deploys the example apps on first boot and lets
+  visitors browse the dashboard read-only (environment variables stay hidden).
+- If the host wipes its disk on every restart, [set up the backup](#surviving-a-wiped-disk) to keep
+  your apps.
 
 ## Quick start
 
